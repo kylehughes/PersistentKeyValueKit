@@ -182,12 +182,13 @@ final class MigrationCodecCoverageTests: XCTestCase {
         XCTAssertNil(try representation.encode(nil, format: .propertyList))
     }
 
-    func test_propertyListStorage_freezeEqualityAndByteCount() throws {
+    func test_propertyListStorage_equalityAndValidation() throws {
         let url = URL(string: "https://example.com")!
 
         XCTAssertThrowsError(try PropertyListStorage.exactCopy(url))
-        XCTAssertThrowsError(try PropertyListStorage.freeze(NSObject()))
         XCTAssertTrue(PropertyListStorage.equal(nil, nil))
+        XCTAssertFalse(PropertyListStorage.equal(nil, 1))
+        XCTAssertFalse(PropertyListStorage.equal(1, nil))
         XCTAssertTrue(PropertyListStorage.equal(Double.nan, Double.nan))
         XCTAssertFalse(PropertyListStorage.equal(Double.nan, 1.0))
         XCTAssertFalse(PropertyListStorage.equal(1.0, Double.nan))
@@ -198,8 +199,8 @@ final class MigrationCodecCoverageTests: XCTestCase {
         XCTAssertFalse(PropertyListStorage.equal(["a": 1], ["a": 1, "b": 2]))
         XCTAssertTrue(PropertyListStorage.equal(url, url))
         XCTAssertFalse(PropertyListStorage.equal(1, "1"))
-        XCTAssertNoThrow(try PropertyListStorage.byteCount(["a": 1]))
-        XCTAssertThrowsError(try PropertyListStorage.byteCount(NSObject()))
+        XCTAssertNoThrow(try PropertyListStorage.validatedStorableObject(["a": 1], maxByteCount: 1_024))
+        XCTAssertThrowsError(try PropertyListStorage.validatedStorableObject(["a": 1], maxByteCount: 1))
     }
 
     func test_proxyRawAndLosslessCodecs_succeed() throws {

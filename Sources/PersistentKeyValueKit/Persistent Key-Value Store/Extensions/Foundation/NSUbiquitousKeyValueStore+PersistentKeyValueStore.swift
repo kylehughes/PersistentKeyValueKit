@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import os
 
 // MARK: - PersistentKeyValueStore Extension
 
@@ -138,16 +139,15 @@ extension NSUbiquitousKeyValueStore: PersistentKeyValueStore {
 /// Forwards a store's change notifications for one key to a registered observer's selector.
 ///
 /// - Important: This type is manually `Sendable` because notifications are delivered on the posting thread. Access to
-///   `isInvalidated` is protected by `lock`, its other stored properties are immutable after initialization, and
-///   `observer` is a weak reference.
+///   `isInvalidated` is protected by an unfair lock, its other stored properties are immutable after initialization,
+///   and `observer` is a weak reference.
 private final class UbiquitousKeyValueStoreKeyObservation: NSObject, StoreKeyObservation, @unchecked Sendable {
     let context: UnsafeMutableRawPointer?
     let keyID: String
     let literalKeyID: [UInt16]
     private(set) weak var observer: NSObject?
 
-    private var isInvalidated: Bool
-    private let lock: NSLock
+    private let isInvalidated: OSAllocatedUnfairLock<Bool>
     private let selector: Selector
     // The store retains this observation through its registry, so a strong reference would form a cycle. Only
     // `activate()` reads it, and the store's own registration calls that.
@@ -168,9 +168,8 @@ private final class UbiquitousKeyValueStoreKeyObservation: NSObject, StoreKeyObs
         self.selector = selector
         self.store = store
 
-        isInvalidated = false
+        isInvalidated = OSAllocatedUnfairLock(initialState: false)
         literalKeyID = LiteralKeyID.codeUnits(of: keyID)
-        lock = NSLock()
 
         super.init()
     }
@@ -178,27 +177,28 @@ private final class UbiquitousKeyValueStoreKeyObservation: NSObject, StoreKeyObs
     // MARK: StoreKeyObservation Implementation
 
     func activate() {
-        for name in [
-            NSUbiquitousKeyValueStore.didChangeExternallyNotification,
-            NSUbiquitousKeyValueStore.didChangeInternallyNotification,
-        ] {
-            NotificationCenter.default.addObserver(
-                self,
-                selector: #selector(didReceive(_:)),
-                name: name,
-                object: store
-            )
-        }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(didReceive(_:)),
+            name: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
+            object: store
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(didReceive(_:)),
+            name: NSUbiquitousKeyValueStore.didChangeInternallyNotification,
+            object: store
+        )
 
         // Invalidation that raced installation could have run before an observer was added, so remove it again.
-        if isInvalidatedWithLock() {
+        if isInvalidated.withLock({ $0 }) {
             NotificationCenter.default.removeObserver(self)
         }
     }
 
     func invalidate() {
-        lock.withLock {
-            isInvalidated = true
+        isInvalidated.withLock {
+            $0 = true
         }
 
         NotificationCenter.default.removeObserver(self)
@@ -209,7 +209,7 @@ private final class UbiquitousKeyValueStoreKeyObservation: NSObject, StoreKeyObs
     @objc
     private func didReceive(_ notification: Notification) {
         guard
-            !isInvalidatedWithLock(),
+            !isInvalidated.withLock({ $0 }),
             let observer,
             NSUbiquitousKeyValueStore.changeNotification(notification, mayAffectKeyID: keyID)
         else {
@@ -217,12 +217,6 @@ private final class UbiquitousKeyValueStoreKeyObservation: NSObject, StoreKeyObs
         }
 
         _ = observer.perform(selector, with: notification)
-    }
-
-    private func isInvalidatedWithLock() -> Bool {
-        lock.withLock {
-            isInvalidated
-        }
     }
 }
 

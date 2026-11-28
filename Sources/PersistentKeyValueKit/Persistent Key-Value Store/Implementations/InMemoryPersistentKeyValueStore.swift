@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import os
 
 /// A thread-safe key-value store that keeps values in memory for the lifetime of the instance.
 ///
@@ -52,27 +53,35 @@ import Foundation
 ///   `NSString` is copied, observers are notified, or replaced or removed values and identifiers are released, so that
 ///   code can access the store again.
 public final class InMemoryPersistentKeyValueStore: @unchecked Sendable {
+    private static let nextMigrationIdentity = OSAllocatedUnfairLock(initialState: UInt64(0))
+
     /// The stable identity of this in-memory store for migration operations.
     let migrationIdentity: PersistentKeyValueMigrationStoreIdentity
 
-    private let lock: NSLock
+    private let lock: OSAllocatedUnfairLock<Void>
     /// The revision of the most recently stored entry. Every stored entry takes a new revision, so migration
     /// verification can rely on a revision never being reused for a replaced or removed entry.
     private var nextRevision: UInt64
-    private var observations: [Observation]
+    private var observationsByKey: [String: [Observation]]
     private var storage: [String: StoredValue]
 
     // MARK: Public Initialization
 
     /// Creates a new in-memory key-value store.
     public init() {
-        lock = NSLock()
-        observations = []
+        let identityNumber = Self.nextMigrationIdentity.withLock { next in
+            next &+= 1
+
+            return next
+        }
+
+        lock = OSAllocatedUnfairLock()
+        observationsByKey = [:]
         storage = [:]
         nextRevision = 0
         migrationIdentity = PersistentKeyValueMigrationStoreIdentity(
             namespace: "InMemoryPersistentKeyValueStore",
-            identifier: UUID().uuidString
+            identifier: String(identityNumber)
         )
     }
 
@@ -92,7 +101,7 @@ public final class InMemoryPersistentKeyValueStore: @unchecked Sendable {
     /// - Returns: The stored value, or `nil` if the store has no entry for the key.
     public func object(forKey key: String) -> Any? {
         Self.withStorageKey(for: key) { storageKey in
-            lock.withLock {
+            lock.withLockUnchecked {
                 storage[storageKey]?.object
             }
         }
@@ -107,7 +116,7 @@ public final class InMemoryPersistentKeyValueStore: @unchecked Sendable {
     /// - Parameter key: The identifier of the entry.
     public func removeObject(forKey key: String) {
         let (removedEntry, observations) = Self.withStorageKey(for: key) { storageKey in
-            lock.withLock {
+            lock.withLockUnchecked {
                 (removeEntry(forKey: storageKey), registeredObservations(for: storageKey))
             }
         }
@@ -138,7 +147,7 @@ public final class InMemoryPersistentKeyValueStore: @unchecked Sendable {
         let storedValue = Self.normalizedValue(value)
 
         let (replacedValue, observations) = Self.withStorageKey(for: key) { storageKey in
-            lock.withLock {
+            lock.withLockUnchecked {
                 nextRevision &+= 1
 
                 return (
@@ -217,25 +226,25 @@ public final class InMemoryPersistentKeyValueStore: @unchecked Sendable {
     /// Returns the registrations for `keyID`. Must be called with the lock held.
     ///
     /// Registrations whose observer has been deallocated are skipped by notification and released on the next
-    /// registration or deregistration, so this does not read the weak observers.
+    /// registration or deregistration for that key, so this does not read the weak observers.
     private func registeredObservations(for keyID: String) -> [Observation] {
-        observations.filter {
-            $0.keyID == keyID
-        }
+        observationsByKey[keyID] ?? []
     }
 
-    /// Removes the registrations whose observer has been deallocated or that `isRemoved` selects for their live
-    /// observer, marking the selected registrations inactive, and returns every live observer read and every removed
-    /// registration. Must be called with the lock held.
+    /// Removes the registrations in `bucket` whose observer has been deallocated or that match `target`, marking the
+    /// removed registrations inactive, and returns every live observer read and every removed registration. Must be
+    /// called with the lock held.
     ///
     /// Reading a weak observer retains it, and that reference becomes the last one if the observer is released on
-    /// another thread. A removed registration can hold the last reference to a bridged `NSString` identifier. Releasing
-    /// either can run a `deinit` that accesses this store, so the caller releases the returned references only after
-    /// the lock is unlocked.
-    private func removeObservations(where isRemoved: (NSObject, Observation) -> Bool) -> [AnyObject] {
+    /// another thread. Releasing either can run a `deinit` that accesses this store, so the caller releases the
+    /// returned references only after the lock is unlocked.
+    private func removeObservations(
+        in bucket: inout [Observation],
+        matching target: (observer: NSObject, context: UnsafeMutableRawPointer?)?
+    ) -> [AnyObject] {
         var references: [AnyObject] = []
 
-        observations.removeAll { observation in
+        bucket.removeAll { observation in
             guard let observer = observation.observer else {
                 references.append(observation)
 
@@ -243,18 +252,77 @@ public final class InMemoryPersistentKeyValueStore: @unchecked Sendable {
             }
 
             references.append(observer)
-            observation.isActive = !isRemoved(observer, observation)
 
-            guard !observation.isActive else {
+            guard
+                let target,
+                observer === target.observer,
+                observation.context == target.context
+            else {
                 return false
             }
 
+            observation.isActive = false
             references.append(observation)
 
             return true
         }
 
         return references
+    }
+
+    private func deregister(_ observer: NSObject, forKeyID keyID: String, context: UnsafeMutableRawPointer?) {
+        let storageKey = Self.storageKey(for: keyID)
+
+        let (references, removedEntry) = lock.withLockUnchecked { () -> ([AnyObject], (key: String, value: [Observation])?) in
+            guard let index = observationsByKey.index(forKey: storageKey) else {
+                return ([], nil)
+            }
+
+            let references = removeObservations(
+                in: &observationsByKey.values[index],
+                matching: (observer, context)
+            )
+
+            guard observationsByKey.values[index].isEmpty else {
+                return (references, nil)
+            }
+
+            return (references, observationsByKey.remove(at: index))
+        }
+
+        // Release the observers, registrations, and any bridged key identifier after the lock is unlocked.
+        withExtendedLifetime((references, removedEntry)) {}
+    }
+
+    private func register(observer target: NSObject, forKeyID keyID: String, context: UnsafeMutableRawPointer?) {
+        let storageKey = Self.storageKey(for: keyID)
+
+        let (references, removedEntry) = lock.withLockUnchecked { () -> ([AnyObject], (key: String, value: [Observation])?) in
+            let newObservation = Observation(observer: target, context: context)
+
+            guard let index = observationsByKey.index(forKey: storageKey) else {
+                observationsByKey[storageKey] = [newObservation]
+
+                return ([], nil)
+            }
+
+            let references = removeObservations(in: &observationsByKey.values[index], matching: nil)
+
+            guard !observationsByKey.values[index].isEmpty else {
+                // Remove the empty bucket so an earlier bridged `NSString` key is replaced and released after unlock.
+                let removedEntry = observationsByKey.remove(at: index)
+                observationsByKey[storageKey] = [newObservation]
+
+                return (references, removedEntry)
+            }
+
+            observationsByKey.values[index].append(newObservation)
+
+            return (references, nil)
+        }
+
+        // Release the observers, registrations, and any bridged key identifier after the lock is unlocked.
+        withExtendedLifetime((references, removedEntry)) {}
     }
 
     /// Notifies each registration in `observations` that is still active when its turn comes.
@@ -264,7 +332,7 @@ public final class InMemoryPersistentKeyValueStore: @unchecked Sendable {
     /// before it is called. The observer is retained by that read and released after the lock is unlocked.
     private func notify(_ observations: [Observation], keyPath: String?) {
         for observation in observations {
-            let observer = lock.withLock {
+            let observer = lock.withLockUnchecked {
                 observation.isActive ? observation.observer : nil
             }
 
@@ -306,7 +374,7 @@ extension InMemoryPersistentKeyValueStore: PersistentKeyValueMigrationBackend {
 
         let storageKey = Self.storageKey(for: write.keyID)
 
-        let result: (UInt64, [Observation], StoredValue?) = try lock.withLock {
+        let result: (UInt64, [Observation], StoredValue?) = try lock.withLockUnchecked {
             if let snapshot, storage[storageKey]?.revision != snapshot.revision {
                 throw PersistentKeyMigrationError.destinationChanged
             }
@@ -348,7 +416,7 @@ extension InMemoryPersistentKeyValueStore: PersistentKeyValueMigrationBackend {
     func migrationSnapshot(for keyID: String) throws -> MigrationSnapshot? {
         let storageKey = Self.storageKey(for: keyID)
 
-        let storedValue = lock.withLock {
+        let storedValue = lock.withLockUnchecked {
             storage[storageKey]
         }
 
@@ -373,7 +441,7 @@ extension InMemoryPersistentKeyValueStore: PersistentKeyValueMigrationBackend {
 
         let storageKey = Self.storageKey(for: keyID)
 
-        return lock.withLock {
+        return lock.withLockUnchecked {
             storage[storageKey]?.revision == snapshot.revision
         }
     }
@@ -413,7 +481,7 @@ extension InMemoryPersistentKeyValueStore: PersistentKeyValueMigrationBackend {
 
         let storageKey = Self.storageKey(for: keyID)
 
-        let (removedEntry, observations) = try lock.withLock {
+        let (removedEntry, observations) = try lock.withLockUnchecked {
             () -> ((key: String, value: StoredValue)?, [Observation]) in
             guard storage[storageKey]?.revision == snapshot.revision else {
                 throw PersistentKeyMigrationError.sourceChanged
@@ -466,16 +534,7 @@ extension InMemoryPersistentKeyValueStore: PersistentKeyValueStore {
         for key: Key,
         context: UnsafeMutableRawPointer?
     ) where Key: PersistentKeyProtocol {
-        let keyID = Self.storageKey(for: key.id)
-
-        let references = lock.withLock {
-            removeObservations { registeredObserver, observation in
-                registeredObserver === observer && observation.keyID == keyID && observation.context == context
-            }
-        }
-
-        // Release the observers and registrations after the lock is unlocked.
-        withExtendedLifetime(references) {}
+        deregister(observer, forKeyID: key.id, context: context)
     }
 
     public func register<Key>(
@@ -484,26 +543,7 @@ extension InMemoryPersistentKeyValueStore: PersistentKeyValueStore {
         with context: UnsafeMutableRawPointer?,
         and selector: Selector
     ) where Key: PersistentKeyProtocol {
-        let keyID = Self.storageKey(for: key.id)
-
-        let references = lock.withLock {
-            let references = removeObservations { _, _ in
-                false
-            }
-
-            observations.append(
-                Observation(
-                    observer: target,
-                    keyID: keyID,
-                    context: context
-                )
-            )
-
-            return references
-        }
-
-        // Release the observers and registrations after the lock is unlocked.
-        withExtendedLifetime(references) {}
+        register(observer: target, forKeyID: key.id, context: context)
     }
 
 }
@@ -619,16 +659,14 @@ private extension InMemoryPersistentKeyValueStore {
     /// registrations with the lock held.
     final class Observation {
         weak var observer: NSObject?
-        let keyID: String
         let context: UnsafeMutableRawPointer?
         /// Whether the registration is still registered. Removing a registration with a live observer clears this, so
         /// a notification that copied the registration earlier skips it. Read and written only with the store's lock
         /// held.
         var isActive = true
 
-        init(observer: NSObject, keyID: String, context: UnsafeMutableRawPointer?) {
+        init(observer: NSObject, context: UnsafeMutableRawPointer?) {
             self.observer = observer
-            self.keyID = keyID
             self.context = context
         }
     }

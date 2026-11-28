@@ -7,13 +7,14 @@
 
 import Foundation
 import ObjectiveC
+import os
 
 /// A key for an Objective-C association that attaches a `Value` to a Foundation object, which retains it.
 ///
 /// A stable object address gives Objective-C associations an immutable process-local key without a mutable global, so
 /// each association is a constant instance of this class.
 internal final class ObjectAssociation<Value>: Sendable where Value: AnyObject {
-    private let creationLock = NSLock()
+    private let creationLock = OSAllocatedUnfairLock()
 
     // MARK: Internal Initialization
 
@@ -32,7 +33,11 @@ internal final class ObjectAssociation<Value>: Sendable where Value: AnyObject {
     /// Creation is serialized per association, so concurrent first requests for the same object return the same value.
     /// Each association has its own lock, so creating one association's value never waits on another's.
     internal func value(for object: AnyObject, creatingWith makeValue: () -> Value) -> Value {
-        creationLock.withLock {
+        if let existingValue = value(for: object) {
+            return existingValue
+        }
+
+        return creationLock.withLockUnchecked {
             if let existingValue = value(for: object) {
                 return existingValue
             }

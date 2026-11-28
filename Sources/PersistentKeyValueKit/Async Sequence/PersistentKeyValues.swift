@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import os
 
 /// An `AsyncSequence` that produces values for a key in a ``PersistentKeyValueStore`` as changes occur.
 ///
@@ -211,28 +212,26 @@ extension PersistentKeyValues {
 /// ``PersistentKeyUIObservableObject``, adapted for `AsyncStream` production.
 ///
 /// - SeeAlso: ``PersistentKeyValueStore`` for thread-safety requirements.
-/// - SeeAlso: https://forums.swift.org/t/crash-when-running-in-swift-6-language-mode/72431/2
 /// - Important: Access to mutable observer state is protected by `state`, and conforming stores are required to be
 ///   thread-safe.
-private final class Observer<Key>: NSObject, Sendable where Key: PersistentKeyProtocol {
+private final class Observer<Key>: Sendable where Key: PersistentKeyProtocol {
+    private let bridge: StoreKeyObserverBridge
     private let key: Key
-    private let keyID: String
-    private let state: State
-
-    /// The store being observed. Marked `nonisolated(unsafe)` because ``PersistentKeyValueStore`` conforming types
-    /// are required to be thread-safe.
-    private nonisolated(unsafe) let store: any PersistentKeyValueStore
+    private let state: OSAllocatedUnfairLock<State>
+    private let store: UncheckedSendableStore
 
     // MARK: Internal Initialization
 
     internal init(key: Key, store: any PersistentKeyValueStore) {
+        let state = OSAllocatedUnfairLock(initialState: State())
+        let wrappedStore = UncheckedSendableStore(store)
+
         self.key = key
-        self.keyID = key.id
-        self.store = store
-
-        state = State()
-
-        super.init()
+        self.state = state
+        self.store = wrappedStore
+        bridge = StoreKeyObserverBridge(keyID: key.id) {
+            Self.valueDidChange(state: state, key: key, store: wrappedStore)
+        }
     }
 
     // MARK: Deinitialization
@@ -254,60 +253,51 @@ private final class Observer<Key>: NSObject, Sendable where Key: PersistentKeyPr
         var initialValue: Key.Value?
 
         let stream = AsyncStream(bufferingPolicy: bufferingPolicy) { continuation in
-            state.setContinuation(continuation, isEmitting: emitsInitialValue)
+            state.withLock {
+                $0.continuation = continuation
+                $0.isEmitting = emitsInitialValue
+            }
 
             continuation.onTermination = { [weak self] _ in
                 self?.deregister()
             }
 
-            store.register(
-                observer: self,
+            store.store.register(
+                observer: bridge,
                 for: key,
                 with: nil,
-                and: #selector(didReceive(_:))
+                and: #selector(StoreKeyObserverBridge.didReceive(_:))
             )
 
             guard emitsInitialValue else {
                 return
             }
 
-            state.discardPendingChange()
-            initialValue = store.get(key)
-            emitPendingChanges()
+            state.withLock {
+                $0.hasPendingChange = false
+            }
+
+            initialValue = store.store.get(key)
+            Self.emitPendingChanges(state: state, key: key, store: store)
         }
 
         return (stream, initialValue)
     }
 
-    // MARK: NSObject Implementation
-
-    /// - SeeAlso: https://forums.swift.org/t/crash-when-running-in-swift-6-language-mode/72431/2
-    @objc
-    internal nonisolated func didReceive(_ notification: Notification) {
-        guard NSUbiquitousKeyValueStore.changeNotification(notification, mayAffectKeyID: keyID) else {
-            return
-        }
-
-        valueDidChange()
-    }
-
-    /// - SeeAlso: https://forums.swift.org/t/crash-when-running-in-swift-6-language-mode/72431/2
-    internal nonisolated override func observeValue(
-        forKeyPath keyPath: String?,
-        of object: Any?,
-        change: [NSKeyValueChangeKey: Any]?,
-        context: UnsafeMutableRawPointer?
-    ) {
-        guard keyPath == nil || keyPath == keyID else {
-            return
-        }
-
-        valueDidChange()
-    }
-
     /// Stops observing the store. Only the first call deregisters.
-    internal nonisolated func deregister() {
-        let (isFirstDeregistration, continuation) = state.markDeregistered()
+    internal func deregister() {
+        let (isFirstDeregistration, continuation) = state.withLock { state -> (Bool, AsyncStream<Key.Value>.Continuation?) in
+            guard !state.isDeregistered else {
+                return (false, nil)
+            }
+
+            let released = state.continuation
+
+            state.isDeregistered = true
+            state.continuation = nil
+
+            return (true, released)
+        }
 
         // Releasing the continuation can release the stream's storage and run its termination handler, which
         // deregisters again, so release it only after the state lock is unlocked.
@@ -317,115 +307,80 @@ private final class Observer<Key>: NSObject, Sendable where Key: PersistentKeyPr
             return
         }
 
-        store.deregister(self, for: key, context: nil)
+        store.store.deregister(bridge, for: key, context: nil)
     }
 
-    // MARK: Private Instance Interface
+    // MARK: Private Static Interface
 
     /// Reads and yields the current value until no change is pending.
     ///
     /// Only the emitting caller runs this loop. Reads happen outside the state lock, so a representation that writes
     /// the observed key while decoding queues another read instead of deadlocking or yielding out of order.
-    private nonisolated func emitPendingChanges() {
-        while let continuation = state.takePendingChange() {
-            continuation.yield(store.get(key))
+    private static func emitPendingChanges(
+        state: OSAllocatedUnfairLock<State>,
+        key: Key,
+        store: UncheckedSendableStore
+    ) {
+        while let continuation = takePendingChange(from: state) {
+            continuation.yield(store.store.get(key))
         }
     }
 
-    private nonisolated func valueDidChange() {
-        guard state.markPendingChange() else {
+    private static func takePendingChange(
+        from state: OSAllocatedUnfairLock<State>
+    ) -> AsyncStream<Key.Value>.Continuation? {
+        state.withLock { state in
+            guard state.hasPendingChange, let continuation = state.continuation else {
+                // Release emission while holding the lock so a concurrent change cannot be recorded between the
+                // final check and the release.
+                state.isEmitting = false
+
+                return nil
+            }
+
+            state.hasPendingChange = false
+
+            return continuation
+        }
+    }
+
+    private static func valueDidChange(
+        state: OSAllocatedUnfairLock<State>,
+        key: Key,
+        store: UncheckedSendableStore
+    ) {
+        let shouldEmit = state.withLock { state -> Bool in
+            guard state.continuation != nil else {
+                return false
+            }
+
+            state.hasPendingChange = true
+
+            guard !state.isEmitting else {
+                return false
+            }
+
+            state.isEmitting = true
+
+            return true
+        }
+
+        guard shouldEmit else {
             return
         }
 
-        emitPendingChanges()
+        emitPendingChanges(state: state, key: key, store: store)
     }
 }
 
 // MARK: - State Definition
 
 extension Observer {
-    /// Mutable state protected by `NSLock`.
-    private final class State: @unchecked Sendable {
-        private let lock: NSLock
-        private var continuation: AsyncStream<Key.Value>.Continuation?
-        private var hasPendingChange: Bool
-        private var isDeregistered: Bool
-        private var isEmitting: Bool
-
-        init() {
-            lock = NSLock()
-            continuation = nil
-            hasPendingChange = false
-            isDeregistered = false
-            isEmitting = false
-        }
-
-        /// Discards changes reported before the initial value is read.
-        func discardPendingChange() {
-            lock.withLock {
-                hasPendingChange = false
-            }
-        }
-
-        /// Marks the observer deregistered, returning whether this call did so and the continuation it released.
-        ///
-        /// The caller releases the continuation after the lock is unlocked.
-        func markDeregistered() -> (isFirstDeregistration: Bool, released: AsyncStream<Key.Value>.Continuation?) {
-            lock.withLock {
-                guard !isDeregistered else {
-                    return (false, nil)
-                }
-
-                let released = continuation
-
-                isDeregistered = true
-                continuation = nil
-
-                return (true, released)
-            }
-        }
-
-        /// Records a change and returns whether the caller became responsible for emitting it.
-        func markPendingChange() -> Bool {
-            lock.withLock {
-                guard continuation != nil else {
-                    return false
-                }
-
-                hasPendingChange = true
-
-                guard !isEmitting else {
-                    return false
-                }
-
-                isEmitting = true
-
-                return true
-            }
-        }
-
-        func setContinuation(_ continuation: AsyncStream<Key.Value>.Continuation, isEmitting: Bool) {
-            lock.withLock {
-                self.continuation = continuation
-                self.isEmitting = isEmitting
-            }
-        }
-
-        /// Consumes the pending change for the emitting caller, or releases emission when none remains.
-        func takePendingChange() -> AsyncStream<Key.Value>.Continuation? {
-            lock.withLock {
-                guard hasPendingChange, let continuation else {
-                    // Release emission while holding the lock so a concurrent change cannot be recorded between the
-                    // final check and the release.
-                    isEmitting = false
-
-                    return nil
-                }
-
-                hasPendingChange = false
-
-                return continuation
-            }
-        }
+    /// Mutable state protected by `OSAllocatedUnfairLock`.
+    private struct State: @unchecked Sendable {
+        var continuation: AsyncStream<Key.Value>.Continuation?
+        var hasPendingChange = false
+        var isDeregistered = false
+        var isEmitting = false
     }
 }

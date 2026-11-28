@@ -73,8 +73,8 @@ extension Double: PrimitiveKeyValuePersistible {
 
         // Launch arguments live in `UserDefaults.argumentDomain` as strings, even when the key models a typed value.
         // Scope this coercion to that domain so ordinary persisted strings do not become numbers by accident.
-        if let stringValue = userDefaults.argumentDomainString(forKey: userDefaultsKey, visibleObject: object) {
-            return Self(stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+        if let stringValue = object as? String {
+            return userDefaults.argumentDomainDouble(forKey: userDefaultsKey, visibleString: stringValue)
         }
 
         return nil

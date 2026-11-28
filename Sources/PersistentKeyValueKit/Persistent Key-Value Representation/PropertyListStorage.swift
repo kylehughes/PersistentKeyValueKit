@@ -33,6 +33,8 @@ internal enum PropertyListStorage {
         switch (lhs, rhs) {
         case (nil, nil):
             return true
+        case (nil, _), (_, nil):
+            return false
         case (let lhs as NSNumber, let rhs as NSNumber):
             return numbersEqual(lhs, rhs, distinguishingIntegerWidths: distinguishingIntegerWidths)
         case (let lhs as NSString, let rhs as NSString):
@@ -59,10 +61,10 @@ internal enum PropertyListStorage {
 
     /// Returns an immutable deep copy of a property-list object that keeps every value exactly.
     ///
-    /// Unlike ``freeze(_:)``, the copy keeps each number's Core Foundation type, including an integer's width and an
-    /// `NSDecimalNumber`, which a serialized property list stores as a 64-bit integer and a double-precision real. A
-    /// migration snapshot is such a copy of the stored object, so a representation decodes the value that an ordinary
-    /// read returns.
+    /// Unlike binary property-list serialization, the copy keeps each number's Core Foundation type, including an
+    /// integer's width and an `NSDecimalNumber`, which a serialized property list stores as a 64-bit integer and a
+    /// double-precision real. A migration snapshot is such a copy of the stored object, so a representation decodes
+    /// the value that an ordinary read returns.
     static func exactCopy(_ object: Any) throws -> Any {
         guard PropertyListSerialization.propertyList(object, isValidFor: .binary) else {
             throw PersistentKeyValueConversionError.invalidStorageValue
@@ -123,7 +125,7 @@ internal enum PropertyListStorage {
             return false
         }
 
-        return lhsData == rhsData
+        return (lhsData as NSData).isEqual(rhsData)
     }
 
     private static func numbersEqual(_ lhs: NSNumber, _ rhs: NSNumber, distinguishingIntegerWidths: Bool) -> Bool {

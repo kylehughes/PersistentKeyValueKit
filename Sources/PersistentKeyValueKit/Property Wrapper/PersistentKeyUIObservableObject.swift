@@ -202,12 +202,14 @@ public final class PersistentKeyUIObservableObject<Key>: ObservableObject where 
         // The observer filters callbacks by key identifier, so each registration creates one for the current key. A
         // callback from another thread reaches the main actor later, possibly after another key or store is selected,
         // so it notifies only while its registration is still current.
-        let observer = Observer<Key>(keyID: key.id) { [weak self] in
-            guard let self, registration == registrationCount else {
-                return
-            }
+        let observer = StoreKeyObserverBridge(keyID: key.id) { [weak self] in
+            performOnMainIfNecessary {
+                guard let self, registration == self.registrationCount else {
+                    return
+                }
 
-            objectWillChange.send()
+                self.objectWillChange.send()
+            }
         }
 
         let observation = StoreObservation(
@@ -247,7 +249,7 @@ public final class PersistentKeyUIObservableObject<Key>: ObservableObject where 
 
 private final class StoreObservation<Key> where Key: PersistentKeyProtocol {
     private let key: Key
-    private let observer: Observer<Key>
+    private let observer: StoreKeyObserverBridge
     private let store: any PersistentKeyValueStore
 
     // MARK: Internal Initialization
@@ -255,7 +257,7 @@ private final class StoreObservation<Key> where Key: PersistentKeyProtocol {
     internal init(
         store: any PersistentKeyValueStore,
         key: Key,
-        observer: Observer<Key>
+        observer: StoreKeyObserverBridge
     ) {
         self.key = key
         self.observer = observer
@@ -265,7 +267,7 @@ private final class StoreObservation<Key> where Key: PersistentKeyProtocol {
             observer: observer,
             for: key,
             with: nil,
-            and: #selector(Observer<Key>.didReceive(_:))
+            and: #selector(StoreKeyObserverBridge.didReceive(_:))
         )
     }
 
@@ -276,57 +278,10 @@ private final class StoreObservation<Key> where Key: PersistentKeyProtocol {
     }
 }
 
-// MARK: - Observer Definition
-
-private final class Observer<Key>: NSObject, ObservableObject where Key: PersistentKeyProtocol {
-    internal let keyID: String
-    internal let objectWillChange: @MainActor () -> Void
-    
-    // MARK: Internal Initialization
-    
-    internal init(
-        keyID: String,
-        objectWillChange: @escaping @MainActor () -> Void
-    ) {
-        self.keyID = keyID
-        self.objectWillChange = objectWillChange
-    }
-    
-    // MARK: NSObject Implementation
-    
-    /// - SeeAlso: https://forums.swift.org/t/crash-when-running-in-swift-6-language-mode/72431/2
-    internal nonisolated override func observeValue(
-        forKeyPath keyPath: String?,
-        of object: Any?,
-        change: [NSKeyValueChangeKey: Any]?,
-        context: UnsafeMutableRawPointer?
-    ) {
-        guard keyPath == nil || keyPath == keyID else {
-            return
-        }
-
-        performOnMainIfNecessary(objectWillChange)
-    }
-    
-    // MARK: Internal Instance Interface
-    
-    /// - SeeAlso: https://forums.swift.org/t/crash-when-running-in-swift-6-language-mode/72431/2
-    @objc
-    internal nonisolated func didReceive(_ notification: Notification) {
-        guard NSUbiquitousKeyValueStore.changeNotification(notification, mayAffectKeyID: keyID) else {
-            return
-        }
-                
-        performOnMainIfNecessary(objectWillChange)
-    }
-    
-    // MARK: Private Instance Interface
-    
-    private func performOnMainIfNecessary(_ action: @escaping @MainActor () -> Void) {
-        if Thread.isMainThread {
-            MainActor.assumeIsolated(action)
-        } else {
-            DispatchQueue.main.async(execute: action)
-        }
+private func performOnMainIfNecessary(_ action: @escaping @MainActor @Sendable () -> Void) {
+    if Thread.isMainThread {
+        MainActor.assumeIsolated(action)
+    } else {
+        DispatchQueue.main.async(execute: action)
     }
 }

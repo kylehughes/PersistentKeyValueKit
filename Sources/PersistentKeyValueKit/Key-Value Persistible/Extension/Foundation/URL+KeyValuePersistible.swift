@@ -170,20 +170,15 @@ extension URL: PrimitiveKeyValuePersistible {
     
     @inlinable
     public static func get(_ userDefaultsKey: String, from userDefaults: UserDefaults) -> Self? {
-        let object = userDefaults.object(forKey: userDefaultsKey)
+        guard let object = userDefaults.object(forKey: userDefaultsKey) else {
+            return nil
+        }
 
         // Launch arguments live in `UserDefaults.argumentDomain` as strings, even when the key models a typed value.
         // Scope parsing to that domain and require a scheme so ordinary persisted strings do not become URLs, and so
         // `url(forKey:)` keeps Foundation's file URL behavior for stored values.
-        if let stringValue = userDefaults.argumentDomainString(forKey: userDefaultsKey, visibleObject: object) {
-            guard
-                let value = URL(string: stringValue.trimmingCharacters(in: .whitespacesAndNewlines)),
-                value.scheme != nil
-            else {
-                return nil
-            }
-
-            return value
+        if let stringValue = object as? String {
+            return userDefaults.url(forKey: userDefaultsKey, visibleString: stringValue)
         }
 
         return userDefaults.url(forKey: userDefaultsKey)

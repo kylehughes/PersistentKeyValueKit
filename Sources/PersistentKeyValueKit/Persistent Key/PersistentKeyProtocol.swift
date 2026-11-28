@@ -267,13 +267,54 @@ extension PersistentKeyProtocol where Self == PersistentKey<Bool> {
     public static func isMigrationCompleted(id: String) -> Self {
         // A digest keeps the marker within `NSUbiquitousKeyValueStore`'s 128-unit key limit for any `id`. Hashing the
         // NFC form gives canonically equivalent identifiers, which Swift considers equal, the same marker.
-        let digest = Data(SHA256.hash(data: Data(id.precomposedStringWithCanonicalMapping.utf8)))
-        return Self(
-            PersistentKeyMigrationTracking.completionMarkerPrefix
-            + digest.base64EncodedString().replacingOccurrences(of: "+", with: "-")
-                    .replacingOccurrences(of: "/", with: "_")
-                    .replacingOccurrences(of: "=", with: ""),
-            defaultValue: false
-        )
+        var normalizedID = id.precomposedStringWithCanonicalMapping
+        let digest = normalizedID.withUTF8 {
+            SHA256.hash(data: $0)
+        }
+
+        let keyID = digest.withUnsafeBytes { digestBytes in
+            let prefix = PersistentKeyMigrationTracking.completionMarkerPrefix
+            let prefixLength = prefix.utf8.count
+            // A 32-byte SHA-256 digest encodes to 43 unpadded base64url ASCII bytes (10 full triplets + 2 tail bytes).
+            let totalLength = prefixLength + 43
+
+            return String(unsafeUninitializedCapacity: totalLength) { buffer in
+                var writeIndex = 0
+
+                for byte in prefix.utf8 {
+                    buffer[writeIndex] = byte
+                    writeIndex += 1
+                }
+
+                let alphabet: StaticString = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+                let table = alphabet.utf8Start
+
+                var readIndex = 0
+                while readIndex < 30 {
+                    let b0 = digestBytes[readIndex]
+                    let b1 = digestBytes[readIndex + 1]
+                    let b2 = digestBytes[readIndex + 2]
+
+                    buffer[writeIndex] = table[Int(b0 >> 2)]
+                    buffer[writeIndex + 1] = table[Int(((b0 & 0x03) << 4) | (b1 >> 4))]
+                    buffer[writeIndex + 2] = table[Int(((b1 & 0x0F) << 2) | (b2 >> 6))]
+                    buffer[writeIndex + 3] = table[Int(b2 & 0x3F)]
+
+                    readIndex += 3
+                    writeIndex += 4
+                }
+
+                let b30 = digestBytes[30]
+                let b31 = digestBytes[31]
+
+                buffer[writeIndex] = table[Int(b30 >> 2)]
+                buffer[writeIndex + 1] = table[Int(((b30 & 0x03) << 4) | (b31 >> 4))]
+                buffer[writeIndex + 2] = table[Int((b31 & 0x0F) << 2)]
+
+                return totalLength
+            }
+        }
+
+        return Self(keyID, defaultValue: false)
     }
 }

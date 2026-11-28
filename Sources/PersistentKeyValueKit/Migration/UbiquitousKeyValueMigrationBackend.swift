@@ -107,12 +107,9 @@ extension UbiquitousKeyValueMigrationBackend: FoundationMigrationBackend {
     ) throws -> MigrationWrite where Key: PersistentKeyProtocol {
         let object = try encodeStorageValue(value, for: key, format: .ubiquitousKeyValueStore)
         if let object {
-            let copy = try PropertyListStorage.storableCopy(of: object)
-            if try PropertyListStorage.byteCount(copy) > 1_048_576 {
-                throw PersistentKeyValueConversionError.invalidStorageValue
-            }
+            let validatedObject = try PropertyListStorage.validatedStorableObject(object, maxByteCount: 1_048_576)
 
-            return MigrationWrite(identity: migrationIdentity, keyID: key.id, object: copy)
+            return MigrationWrite(identity: migrationIdentity, keyID: key.id, object: validatedObject)
         }
 
         return MigrationWrite(identity: migrationIdentity, keyID: key.id, object: nil)

@@ -6,13 +6,13 @@
 //
 
 import Foundation
+import os
 
 /// Synchronizes in-process migration ownership; store operations never run under this lock.
-private final class PersistentKeyMigrationRegistry: @unchecked Sendable {
+private final class PersistentKeyMigrationRegistry: Sendable {
     static let shared = PersistentKeyMigrationRegistry()
 
-    private let lock = NSLock()
-    private var resources = Set<Resource>()
+    private let resources = OSAllocatedUnfairLock(initialState: Set<Resource>())
 
     // MARK: Private Initialization
 
@@ -22,7 +22,7 @@ private final class PersistentKeyMigrationRegistry: @unchecked Sendable {
     // MARK: Internal Instance Interface
 
     func claim(_ values: Set<Resource>) -> Bool {
-        lock.withLock {
+        resources.withLock { resources in
             guard values.isDisjoint(with: resources) else {
                 return false
             }
@@ -33,7 +33,7 @@ private final class PersistentKeyMigrationRegistry: @unchecked Sendable {
     }
 
     func release(_ values: Set<Resource>) {
-        lock.withLock {
+        resources.withLock { resources in
             resources.subtract(values)
         }
     }
@@ -651,12 +651,23 @@ extension PersistentKeyValueMigrationBackend {
 
         let mappings = items.map(\.mapping)
         let isSameStore = migrationIdentity == destination.migrationIdentity
+        // Compute each key's store-specific identity once for same-store, duplicate, overlap, and claim checks.
+        let keyEntries = mappings.map { mapping in
+            let sourceID = mapping.sourceKeyID
+            let destinationID = mapping.destinationKeyID
+
+            return (
+                sourceID: sourceID,
+                destinationID: destinationID,
+                sourceIdentity: migrationKeyIdentity(sourceID),
+                destinationIdentity: destination.migrationKeyIdentity(destinationID)
+            )
+        }
+
         // Key identity is the store's own: Foundation stores keep literally different spellings apart, while the
         // in-memory store treats canonically equivalent spellings as one key.
         if isSameStore,
-            mappings.contains(where: {
-                migrationKeyIdentity($0.sourceKeyID) == migrationKeyIdentity($0.destinationKeyID)
-            })
+            keyEntries.contains(where: { $0.sourceIdentity == $0.destinationIdentity })
         {
             throw PersistentKeyMigrationError.sameStore
         }
@@ -665,41 +676,39 @@ extension PersistentKeyValueMigrationBackend {
         // Comparing code units of the NFC form also rejects canonically equivalent spellings of the prefix, such as one
         // with KELVIN SIGN for `K`, which the in-memory store treats as a marker's key.
         let markerPrefix = PersistentKeyMigrationTracking.completionMarkerPrefix.utf16
-        var sourceIDs = Set<PersistentKeyMigrationKeyIdentity>()
-        var destinationIDs = Set<PersistentKeyMigrationKeyIdentity>()
-        for mapping in mappings {
-            let sourceID = mapping.sourceKeyID
-            let destinationID = mapping.destinationKeyID
-            for id in [sourceID, destinationID] {
-                guard !id.precomposedStringWithCanonicalMapping.utf16.starts(with: markerPrefix) else {
-                    throw PersistentKeyMigrationError.reservedKey(id)
-                }
+        var sourceIDs = Set<PersistentKeyMigrationKeyIdentity>(minimumCapacity: keyEntries.count)
+        var destinationIDs = Set<PersistentKeyMigrationKeyIdentity>(minimumCapacity: keyEntries.count)
+        for entry in keyEntries {
+            guard !entry.sourceID.precomposedStringWithCanonicalMapping.utf16.starts(with: markerPrefix) else {
+                throw PersistentKeyMigrationError.reservedKey(entry.sourceID)
             }
 
-            guard sourceIDs.insert(migrationKeyIdentity(sourceID)).inserted else {
-                throw PersistentKeyMigrationError.duplicateKey(sourceID)
+            guard !entry.destinationID.precomposedStringWithCanonicalMapping.utf16.starts(with: markerPrefix) else {
+                throw PersistentKeyMigrationError.reservedKey(entry.destinationID)
             }
 
-            guard destinationIDs.insert(destination.migrationKeyIdentity(destinationID)).inserted else {
-                throw PersistentKeyMigrationError.duplicateKey(destinationID)
+            guard sourceIDs.insert(entry.sourceIdentity).inserted else {
+                throw PersistentKeyMigrationError.duplicateKey(entry.sourceID)
             }
 
-            guard !migrationKeyIDExceedsLimit(sourceID) else {
-                throw PersistentKeyMigrationError.keyIdentifierTooLong(sourceID)
+            guard destinationIDs.insert(entry.destinationIdentity).inserted else {
+                throw PersistentKeyMigrationError.duplicateKey(entry.destinationID)
             }
 
-            guard !destination.migrationKeyIDExceedsLimit(destinationID) else {
-                throw PersistentKeyMigrationError.keyIdentifierTooLong(destinationID)
+            guard !migrationKeyIDExceedsLimit(entry.sourceID) else {
+                throw PersistentKeyMigrationError.keyIdentifierTooLong(entry.sourceID)
+            }
+
+            guard !destination.migrationKeyIDExceedsLimit(entry.destinationID) else {
+                throw PersistentKeyMigrationError.keyIdentifierTooLong(entry.destinationID)
             }
         }
 
         // No item maps a key to itself within one store, so a destination that matches a source is another item's.
         if isSameStore,
-            let overlap = mappings.first(where: {
-                sourceIDs.contains(migrationKeyIdentity($0.destinationKeyID))
-            })
+            let overlap = keyEntries.first(where: { sourceIDs.contains($0.destinationIdentity) })
         {
-            throw PersistentKeyMigrationError.overlappingKeys(overlap.destinationKeyID)
+            throw PersistentKeyMigrationError.overlappingKeys(overlap.destinationID)
         }
 
         let tracked: (marker: PersistentKey<Bool>, recorder: any PersistentKeyValueMigrationBackend)?
@@ -718,22 +727,17 @@ extension PersistentKeyValueMigrationBackend {
             tracked = nil
         }
 
-        var resources = Set(
-            mappings.map {
-                PersistentKeyMigrationRegistry.Resource(
-                    identity: migrationIdentity,
-                    key: migrationKeyIdentity($0.sourceKeyID)
-                )
-            }
+        var resources = Set<PersistentKeyMigrationRegistry.Resource>(
+            minimumCapacity: sourceIDs.count + destinationIDs.count + (tracked == nil ? 0 : 1)
         )
-        resources.formUnion(
-            mappings.map {
-                PersistentKeyMigrationRegistry.Resource(
-                    identity: destination.migrationIdentity,
-                    key: destination.migrationKeyIdentity($0.destinationKeyID)
-                )
-            }
-        )
+        for key in sourceIDs {
+            resources.insert(PersistentKeyMigrationRegistry.Resource(identity: migrationIdentity, key: key))
+        }
+        for key in destinationIDs {
+            resources.insert(
+                PersistentKeyMigrationRegistry.Resource(identity: destination.migrationIdentity, key: key)
+            )
+        }
         if let tracked {
             resources.insert(
                 PersistentKeyMigrationRegistry.Resource(

@@ -258,6 +258,17 @@ final class InMemoryPersistentKeyValueStoreAccessorTests: XCTestCase {
         XCTAssertEqual(observer.observations.map(\.keyPath), [name])
     }
 
+    func test_deregister_unregisteredKey_isNoOp() {
+        let store = InMemoryPersistentKeyValueStore()
+        let observer = RecordingKeyObserver()
+        let key = PersistentKey("key:\(#function)", defaultValue: 0)
+
+        store.deregister(observer, for: key, context: nil)
+        store.set(key, to: 1)
+
+        XCTAssertTrue(observer.observations.isEmpty)
+    }
+
     func test_removeObject_releasedKeyIdentifierReadsStore_doesNotDeadlock() {
         // The store keeps an ASCII identifier backed by its `NSString` and copies a non-ASCII one.
         for name in ["key:\(#function).preference", "key:\(#function).pr\u{E9}f\u{E9}rence"] {

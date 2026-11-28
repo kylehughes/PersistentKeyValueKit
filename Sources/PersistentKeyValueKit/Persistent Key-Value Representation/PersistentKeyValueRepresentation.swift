@@ -1002,32 +1002,22 @@ internal func isStorableEntry(at key: String, in objects: inout [String: Any], v
 ///
 /// See ``storablePropertyList(_:)``.
 internal func isStorableDictionary(_ objects: inout [String: Any]) -> Bool {
-    var holdsMutableObject = false
+    // Reading values by index avoids retaining keys in the common case where every entry is already immutable.
+    var copies: [(key: String, copy: AnyObject)] = []
 
-    // Reading values alone costs much less than reading key-value pairs, and an entry rarely holds a mutable object,
-    // so the keys are read only to replace such an entry.
-    let isStorable = objects.values.allSatisfy { object in
-        switch storableSnapshot(of: object) {
+    for index in objects.indices {
+        switch storableSnapshot(of: objects.values[index]) {
         case nil:
             return false
         case .unchanged?:
-            return true
-        case .copied?:
-            holdsMutableObject = true
-            return true
+            continue
+        case .copied(let copy)?:
+            copies.append((objects.keys[index], copy))
         }
     }
 
-    guard isStorable else {
-        return false
-    }
-
-    if holdsMutableObject {
-        for (key, object) in objects {
-            if case .copied(let copy)? = storableSnapshot(of: object) {
-                objects[key] = copy
-            }
-        }
+    for (key, copy) in copies {
+        objects[key] = copy
     }
 
     return true
@@ -1256,7 +1246,7 @@ where Representation.Value == Value {
         return nil
     }
 
-    guard isStorablePropertyList(encoded), let object = try? PropertyListStorage.exactCopy(encoded) else {
+    guard let object = storablePropertyList(encoded) else {
         throw PersistentKeyValueConversionError.encodingFailed
     }
 

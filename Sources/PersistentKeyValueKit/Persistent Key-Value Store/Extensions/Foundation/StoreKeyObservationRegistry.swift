@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import os
 
 /// A registration that delivers one Foundation store's changes for one key to one observer.
 internal protocol StoreKeyObservation: AnyObject {
@@ -47,14 +48,14 @@ internal protocol StoreKeyObservation: AnyObject {
 /// lock is taken, because reading an identifier bridged from an `NSString` calls the object's methods, which can do the
 /// same.
 internal final class StoreKeyObservationRegistry: @unchecked Sendable {
-    private let lock: NSLock
-    private var observations: [any StoreKeyObservation]
+    private let lock: OSAllocatedUnfairLock<Void>
+    private var observationsByKey: [[UInt16]: [any StoreKeyObservation]]
 
     // MARK: Private Initialization
 
     private init() {
-        lock = NSLock()
-        observations = []
+        lock = OSAllocatedUnfairLock()
+        observationsByKey = [:]
     }
 
     // MARK: Internal Static Interface
@@ -75,14 +76,8 @@ internal final class StoreKeyObservationRegistry: @unchecked Sendable {
     /// The observation is registered before it is activated, so a callback delivered during activation can deregister
     /// it.
     internal func insert(_ observation: any StoreKeyObservation) {
-        let (removed, liveObservers) = lock.withLock {
-            let removed = removeObservations { _, _ in
-                false
-            }
-
-            observations.append(observation)
-
-            return removed
+        let (removed, liveObservers) = lock.withLockUnchecked {
+            insertObservation(observation, into: &observationsByKey[observation.literalKeyID, default: []])
         }
 
         // Release the observers after the lock is unlocked.
@@ -102,12 +97,18 @@ internal final class StoreKeyObservationRegistry: @unchecked Sendable {
     internal func remove(_ observer: NSObject, keyID: String, context: UnsafeMutableRawPointer?) {
         let literalKeyID = LiteralKeyID.codeUnits(of: keyID)
 
-        let (removed, liveObservers) = lock.withLock {
-            removeObservations { registeredObserver, observation in
-                registeredObserver === observer
-                    && observation.literalKeyID == literalKeyID
-                    && observation.context == context
+        let (removed, liveObservers) = lock.withLockUnchecked { () -> ([any StoreKeyObservation], [NSObject]) in
+            guard var bucket = observationsByKey.removeValue(forKey: literalKeyID) else {
+                return ([], [])
             }
+
+            let result = removeObservations(in: &bucket, matching: (observer, context))
+
+            if !bucket.isEmpty {
+                observationsByKey[literalKeyID] = bucket
+            }
+
+            return result
         }
 
         // Release the observers after the lock is unlocked.
@@ -124,20 +125,31 @@ internal final class StoreKeyObservationRegistry: @unchecked Sendable {
 
     // MARK: Private Instance Interface
 
-    /// Removes the observations whose observer has been deallocated or that `isRemoved` selects for their live
-    /// observer, returning them and every live observer read. Must be called with the lock held.
+    private func insertObservation(
+        _ observation: any StoreKeyObservation,
+        into bucket: inout [any StoreKeyObservation]
+    ) -> (removed: [any StoreKeyObservation], liveObservers: [NSObject]) {
+        let result = removeObservations(in: &bucket, matching: nil)
+        bucket.append(observation)
+
+        return result
+    }
+
+    /// Removes the observations in `bucket` whose observer has been deallocated or that match `target`, returning them
+    /// and every live observer read. Must be called with the lock held.
     ///
     /// Reading a weak observer retains it, and that reference becomes the last one if the observer is released on
     /// another thread. A removed observation can hold the last reference to an identifier bridged from an `NSString`.
     /// Releasing either can run a `deinit` that deregisters, so the caller releases the returned references only after
     /// the lock is unlocked.
     private func removeObservations(
-        where isRemoved: (NSObject, any StoreKeyObservation) -> Bool
+        in bucket: inout [any StoreKeyObservation],
+        matching target: (observer: NSObject, context: UnsafeMutableRawPointer?)?
     ) -> (removed: [any StoreKeyObservation], liveObservers: [NSObject]) {
         var liveObservers: [NSObject] = []
         var removed: [any StoreKeyObservation] = []
 
-        observations.removeAll { observation in
+        bucket.removeAll { observation in
             // An observer that deregisters from its own `deinit` already reads as `nil` here.
             guard let observer = observation.observer else {
                 removed.append(observation)
@@ -147,7 +159,11 @@ internal final class StoreKeyObservationRegistry: @unchecked Sendable {
 
             liveObservers.append(observer)
 
-            guard isRemoved(observer, observation) else {
+            guard
+                let target,
+                observer === target.observer,
+                observation.context == target.context
+            else {
                 return false
             }
 

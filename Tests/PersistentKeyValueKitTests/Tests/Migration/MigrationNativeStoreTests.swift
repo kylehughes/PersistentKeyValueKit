@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import os
 import XCTest
 
 @testable import PersistentKeyValueKit
@@ -384,6 +385,57 @@ final class MigrationNativeStoreTests: XCTestCase {
                 applicationIdentifier: "test.cafe\u{301}"
             )
         )
+        XCTAssertTrue(UserDefaults.isValidMigrationDomain("app", applicationIdentifier: "test.bundle"))
+    }
+
+    func test_objectAssociation_concurrentFirstCreation_returnsSameInstance() {
+        final class Host: NSObject, @unchecked Sendable {}
+        final class Token: @unchecked Sendable {}
+
+        let association = ObjectAssociation<Token>()
+        let host = Host()
+        let enteredCreation = DispatchSemaphore(value: 0)
+        let secondStarted = DispatchSemaphore(value: 0)
+        let firstDone = DispatchSemaphore(value: 0)
+        let secondDone = DispatchSemaphore(value: 0)
+        let creationCount = OSAllocatedUnfairLock(initialState: 0)
+        let results = OSAllocatedUnfairLock<(first: Token?, second: Token?)>(initialState: (nil, nil))
+
+        DispatchQueue.global().async {
+            let value = association.value(for: host) {
+                creationCount.withLock { $0 += 1 }
+                enteredCreation.signal()
+                secondStarted.wait()
+                // Give the racing caller time to pass the lock-free fast path and wait on `creationLock`.
+                Thread.sleep(forTimeInterval: 0.02)
+
+                return Token()
+            }
+            results.withLock { $0.first = value }
+            firstDone.signal()
+        }
+
+        enteredCreation.wait()
+
+        DispatchQueue.global().async {
+            secondStarted.signal()
+            let value = association.value(for: host) {
+                creationCount.withLock { $0 += 1 }
+
+                return Token()
+            }
+            results.withLock { $0.second = value }
+            secondDone.signal()
+        }
+
+        firstDone.wait()
+        secondDone.wait()
+
+        let (firstValue, secondValue) = results.withLock { ($0.first, $0.second) }
+        XCTAssertEqual(creationCount.withLock { $0 }, 1)
+        XCTAssertNotNil(firstValue)
+        XCTAssertTrue(firstValue === secondValue)
+        XCTAssertTrue(association.value(for: host) === firstValue)
     }
 
     func test_migrationMetadataLifetime_followsNativeObject() throws {

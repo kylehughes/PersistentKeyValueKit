@@ -171,16 +171,60 @@ extension UserDefaults {
 
     // MARK: Internal Instance Interface
 
-    /// Returns the launch argument for `key` when it is the visible value, or `nil` when the visible value comes from
-    /// another domain.
-    @inlinable
-    internal func argumentDomainString(forKey key: String, visibleObject: Any?) -> String? {
-        // `volatileDomain(forName:)` materializes the whole domain. First check the effective object so typed
-        // stored values avoid that work on every read.
-        guard let visibleString = visibleObject as? String else {
+    /// Parses a launch-argument boolean for `key` when `visibleString` is the visible launch argument, or returns `nil`
+    /// otherwise.
+    @usableFromInline
+    internal func argumentDomainBool(forKey key: String, visibleString: String) -> Bool? {
+        guard let stringValue = argumentDomainTrimmedString(forKey: key, visibleString: visibleString) else {
             return nil
         }
 
+        switch stringValue.lowercased() {
+        case "1", "true", "yes": return true
+        case "0", "false", "no": return false
+        default: return nil
+        }
+    }
+
+    /// Parses a launch-argument `Double` for `key` when `visibleString` is the visible launch argument, or returns
+    /// `nil` otherwise.
+    @usableFromInline
+    internal func argumentDomainDouble(forKey key: String, visibleString: String) -> Double? {
+        argumentDomainTrimmedString(forKey: key, visibleString: visibleString).flatMap(Double.init)
+    }
+
+    /// Parses a launch-argument `Float` for `key` when `visibleString` is the visible launch argument, or returns
+    /// `nil` otherwise.
+    @usableFromInline
+    internal func argumentDomainFloat(forKey key: String, visibleString: String) -> Float? {
+        argumentDomainTrimmedString(forKey: key, visibleString: visibleString).flatMap(Float.init)
+    }
+
+    /// Parses a launch-argument `Int` for `key` when `visibleString` is the visible launch argument, or returns `nil`
+    /// otherwise.
+    @usableFromInline
+    internal func argumentDomainInt(forKey key: String, visibleString: String) -> Int? {
+        argumentDomainTrimmedString(forKey: key, visibleString: visibleString).flatMap(Int.init)
+    }
+
+    /// Resolves a `URL` for `key` when the visible stored object is `visibleString`, parsing a launch argument (which
+    /// requires a scheme) or falling back to `url(forKey:)` for persisted file paths.
+    @usableFromInline
+    internal func url(forKey key: String, visibleString: String) -> URL? {
+        if let trimmedArgument = argumentDomainTrimmedString(forKey: key, visibleString: visibleString) {
+            guard let value = URL(string: trimmedArgument), value.scheme != nil else {
+                return nil
+            }
+
+            return value
+        }
+
+        return url(forKey: key)
+    }
+
+    /// Returns the trimmed launch argument for `key` when `visibleString` is the visible value from
+    /// `UserDefaults.argumentDomain`, or `nil` when the visible value comes from another domain.
+    private func argumentDomainTrimmedString(forKey key: String, visibleString: String) -> String? {
         // A managed (forced) preference outranks the argument domain, so the visible string may be the managed
         // value even when a launch argument exists. Parse only a visible value that is the launch argument.
         // Swift's `volatileDomain(forName:)` bridges the domain to a Swift dictionary, whose lookup also matches a
@@ -197,7 +241,7 @@ extension UserDefaults {
             return nil
         }
 
-        return argument
+        return argument.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -251,6 +295,16 @@ final class UserDefaultsMigrationDomain: Sendable {
 extension UserDefaults {
     // MARK: Fileprivate Static Interface
 
+    /// Core Foundation domain aliases that can refer to a reserved store under a different migration identity,
+    /// pre-folded once for comparison.
+    fileprivate static let foldedReservedDomainNames: [String] = [
+        argumentDomain,
+        registrationDomain,
+        globalDomain,
+        kCFPreferencesAnyApplication as String,
+        kCFPreferencesCurrentApplication as String,
+    ].map(migrationDomainIdentifier)
+
     fileprivate static let migrationDomainAssociation = ObjectAssociation<UserDefaultsMigrationDomain>()
 
     // MARK: Internal Static Interface
@@ -259,33 +313,51 @@ extension UserDefaults {
         _ name: String,
         applicationIdentifier: String? = Bundle.main.bundleIdentifier
     ) -> Bool {
-        // Core Foundation aliases can refer to the same store under a different migration identity.
-        let reservedNames = [
-            argumentDomain,
-            registrationDomain,
-            globalDomain,
-            kCFPreferencesAnyApplication as String,
-            kCFPreferencesCurrentApplication as String,
-            applicationIdentifier,
-        ]
-        let foldedName = migrationDomainIdentifier(name)
-
         // Core Foundation resolves a name containing `/` as a preferences file path, and it removes a `.plist` suffix
         // in any case, so these names can open another name's preferences file under a different identity. A leading
         // `~` is rejected as path-shaped too. Core Foundation reads these delimiters as code units, while Swift's
         // `Character` comparison would miss one followed by a combining mark. Core Foundation also ends a name at its
         // first NUL, so names that differ only after one open the same domain under different identities.
+        let utf8 = name.utf8
         guard
-            !name.isEmpty,
-            !name.utf8.contains(0),
-            !name.utf8.contains(UInt8(ascii: "/")),
-            name.utf8.first != UInt8(ascii: "~"),
-            !foldedName.utf8.reversed().starts(with: ".plist".utf8.reversed())
+            let firstByte = utf8.first,
+            firstByte != UInt8(ascii: "~"),
+            !utf8.contains(0),
+            !utf8.contains(UInt8(ascii: "/"))
         else {
             return false
         }
 
-        return !reservedNames.contains { $0.map(migrationDomainIdentifier) == foldedName }
+        let foldedName = migrationDomainIdentifier(name)
+        guard !hasPropertyListSuffix(foldedName) else {
+            return false
+        }
+
+        return !foldedReservedDomainNames.contains(foldedName)
+            && applicationIdentifier.map(migrationDomainIdentifier) != foldedName
+    }
+
+    private static func hasPropertyListSuffix(_ foldedName: String) -> Bool {
+        let utf8 = foldedName.utf8
+        let suffix: StaticString = ".plist"
+        let suffixCount = suffix.utf8CodeUnitCount
+
+        guard utf8.count >= suffixCount else {
+            return false
+        }
+
+        var index = utf8.index(utf8.endIndex, offsetBy: -suffixCount)
+        let suffixBytes = suffix.utf8Start
+
+        for offset in 0 ..< suffixCount {
+            guard utf8[index] == suffixBytes[offset] else {
+                return false
+            }
+
+            utf8.formIndex(after: &index)
+        }
+
+        return true
     }
 
     /// Returns the identifier that identifies a persistent domain across names that differ only by case or Unicode

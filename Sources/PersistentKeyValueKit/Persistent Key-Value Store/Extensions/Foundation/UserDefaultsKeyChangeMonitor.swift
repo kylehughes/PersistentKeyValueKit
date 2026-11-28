@@ -7,6 +7,7 @@
 
 import Darwin
 import Foundation
+import os
 
 // MARK: - UserDefaultsKeyChangeObservation Definition
 
@@ -116,7 +117,7 @@ internal final class UserDefaultsKeyChangeObservation: NSObject, StoreKeyObserva
 ///   set before the registration joins its key and then accessed only by the reconciling caller, and `userDefaults` is
 ///   a weak reference.
 internal final class UserDefaultsKeyChangeMonitor: NSObject, @unchecked Sendable {
-    private let lock: NSLock
+    private let lock: OSAllocatedUnfairLock<Void>
 
     /// The number of changes reported, which tells a registration whether a change was reported during its first read.
     private var changeCount: Int
@@ -139,7 +140,7 @@ internal final class UserDefaultsKeyChangeMonitor: NSObject, @unchecked Sendable
         changeCount = 0
         hasPendingChange = false
         isReconciling = false
-        lock = NSLock()
+        lock = OSAllocatedUnfairLock()
         observedKeys = []
         pendingReads = []
         reconciliationCount = 0
@@ -183,7 +184,7 @@ internal final class UserDefaultsKeyChangeMonitor: NSObject, @unchecked Sendable
     internal func add(_ observation: UserDefaultsKeyChangeObservation) {
         let thread = pthread_self()
 
-        let read: PendingRead? = lock.withLock {
+        let read: PendingRead? = lock.withLockUnchecked {
             guard !observation.isInvalidated else {
                 return nil
             }
@@ -208,7 +209,7 @@ internal final class UserDefaultsKeyChangeMonitor: NSObject, @unchecked Sendable
         // Read without the lock held: an overridden getter can write the store, report a change, or register.
         let object = userDefaults?.object(forKey: read.keyID) as AnyObject?
 
-        let isChangedDuringRead = lock.withLock {
+        let isChangedDuringRead = lock.withLockUnchecked {
             pendingReads.removeAll {
                 $0 === read
             }
@@ -259,23 +260,24 @@ internal final class UserDefaultsKeyChangeMonitor: NSObject, @unchecked Sendable
 
     /// Stops delivering changes to `observation`.
     internal func remove(_ observation: UserDefaultsKeyChangeObservation) {
-        let removedKey: ObservedKey? = lock.withLock {
+        let removedKey: ObservedKey? = lock.withLockUnchecked {
             observation.isInvalidated = true
 
-            guard let index = observedKeys.firstIndex(where: { $0.observations.contains { $0 === observation } }) else {
+            guard
+                let keyIndex = observedKeys.firstIndex(where: { $0.literalKeyID == observation.literalKeyID }),
+                let observationIndex = observedKeys[keyIndex].observations.firstIndex(where: { $0 === observation })
+            else {
                 return nil
             }
 
             // The caller holds `observation`, so removing it does not release it or its comparison value.
-            observedKeys[index].observations.removeAll {
-                $0 === observation
-            }
+            observedKeys[keyIndex].observations.remove(at: observationIndex)
 
-            guard observedKeys[index].observations.isEmpty else {
+            guard observedKeys[keyIndex].observations.isEmpty else {
                 return nil
             }
 
-            return observedKeys.remove(at: index)
+            return observedKeys.remove(at: keyIndex)
         }
 
         // The key's identifier can be the last reference to an earlier registration's `NSString`, whose release can
@@ -286,6 +288,9 @@ internal final class UserDefaultsKeyChangeMonitor: NSObject, @unchecked Sendable
     // MARK: Private Static Interface
 
     private static let association = ObjectAssociation<UserDefaultsKeyChangeMonitor>()
+    private nonisolated(unsafe) static let settingChange: [NSKeyValueChangeKey: Any] = [
+        .kindKey: NSKeyValueChange.setting.rawValue,
+    ]
 
     /// Returns whether a read differs from a comparison value.
     ///
@@ -316,14 +321,34 @@ internal final class UserDefaultsKeyChangeMonitor: NSObject, @unchecked Sendable
     /// Only one caller reconciles at a time. Another caller records its work and returns, and the reconciling caller
     /// performs it before finishing.
     private func reconcile() {
-        guard let reconciliation = beginReconciling() else {
+        let firstPass: (reconciliation: Int, observedKeys: [ObservedKey], changeCount: Int)? = lock.withLockUnchecked {
+            guard !isReconciling else {
+                return nil
+            }
+
+            isReconciling = true
+            reconciliationCount &+= 1
+            hasPendingChange = false
+
+            return (reconciliationCount, observedKeys, changeCount)
+        }
+
+        guard let firstPass else {
             return
         }
 
-        while let pass = takePendingKeys() {
-            for observedKey in pass.observedKeys {
-                reconcile(observedKey, reconciliation: reconciliation, changeCount: pass.changeCount)
+        reconcile(firstPass: firstPass)
+    }
+
+    private func reconcile(firstPass: (reconciliation: Int, observedKeys: [ObservedKey], changeCount: Int)) {
+        var pass: (observedKeys: [ObservedKey], changeCount: Int)? = (firstPass.observedKeys, firstPass.changeCount)
+
+        while let currentPass = pass {
+            for observedKey in currentPass.observedKeys {
+                reconcile(observedKey, reconciliation: firstPass.reconciliation, changeCount: currentPass.changeCount)
             }
+
+            pass = takePendingKeys()
         }
     }
 
@@ -373,7 +398,7 @@ internal final class UserDefaultsKeyChangeMonitor: NSObject, @unchecked Sendable
             guard
                 isChanged,
                 let observer = observation.observer,
-                !lock.withLock({ observation.isInvalidated })
+                !lock.withLockUnchecked({ observation.isInvalidated })
             else {
                 continue
             }
@@ -381,23 +406,9 @@ internal final class UserDefaultsKeyChangeMonitor: NSObject, @unchecked Sendable
             observer.observeValue(
                 forKeyPath: observedKey.keyID,
                 of: userDefaults,
-                change: [.kindKey: NSKeyValueChange.setting.rawValue],
+                change: Self.settingChange,
                 context: observation.context
             )
-        }
-    }
-
-    /// Returns the reconciliation the caller became responsible for, or `nil` if another caller is reconciling.
-    private func beginReconciling() -> Int? {
-        lock.withLock {
-            guard !isReconciling else {
-                return nil
-            }
-
-            isReconciling = true
-            reconciliationCount &+= 1
-
-            return reconciliationCount
         }
     }
 
@@ -407,7 +418,7 @@ internal final class UserDefaultsKeyChangeMonitor: NSObject, @unchecked Sendable
     /// A key is read even when its observers have been deallocated, so its comparison values stay current until its
     /// registrations are removed.
     private func takePendingKeys() -> (observedKeys: [ObservedKey], changeCount: Int)? {
-        lock.withLock {
+        lock.withLockUnchecked {
             guard hasPendingChange else {
                 // Release reconciliation while holding the lock so a concurrent change cannot be recorded between the
                 // final check and the release.
@@ -424,12 +435,31 @@ internal final class UserDefaultsKeyChangeMonitor: NSObject, @unchecked Sendable
 
     @objc
     private func userDefaultsDidChange(_ notification: Notification) {
-        lock.withLock {
+        let firstPass: (reconciliation: Int, observedKeys: [ObservedKey], changeCount: Int)? = lock.withLockUnchecked {
             changeCount &+= 1
-            hasPendingChange = true
+
+            guard !observedKeys.isEmpty else {
+                return nil
+            }
+
+            guard !isReconciling else {
+                hasPendingChange = true
+
+                return nil
+            }
+
+            isReconciling = true
+            reconciliationCount &+= 1
+            hasPendingChange = false
+
+            return (reconciliationCount, observedKeys, changeCount)
         }
 
-        reconcile()
+        guard let firstPass else {
+            return
+        }
+
+        reconcile(firstPass: firstPass)
     }
 }
 

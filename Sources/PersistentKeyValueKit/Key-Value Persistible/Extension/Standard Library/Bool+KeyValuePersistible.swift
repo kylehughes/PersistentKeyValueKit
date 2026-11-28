@@ -73,12 +73,8 @@ extension Bool: PrimitiveKeyValuePersistible {
 
         // Launch arguments live in `UserDefaults.argumentDomain` as strings, even when the key models a typed value.
         // Scope this coercion to that domain so ordinary persisted strings do not become booleans by accident.
-        if let stringValue = userDefaults.argumentDomainString(forKey: userDefaultsKey, visibleObject: object) {
-            switch stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            case "1", "true", "yes": return true
-            case "0", "false", "no": return false
-            default: return nil
-            }
+        if let stringValue = object as? String {
+            return userDefaults.argumentDomainBool(forKey: userDefaultsKey, visibleString: stringValue)
         }
 
         return nil

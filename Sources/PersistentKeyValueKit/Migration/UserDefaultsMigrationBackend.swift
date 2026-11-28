@@ -138,7 +138,7 @@ extension UserDefaultsMigrationBackend: FoundationMigrationBackend {
             return MigrationWrite(
                 identity: migrationIdentity,
                 keyID: key.id,
-                object: try PropertyListStorage.storableCopy(of: object)
+                object: try PropertyListStorage.validatedStorableObject(object)
             )
         }
 
