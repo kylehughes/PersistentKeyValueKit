@@ -348,6 +348,42 @@ extension UserDefaultsKeyChangeObservationTests {
         }
     }
 
+    func test_register_existingAndNewObserversCompareAgainstTheirOwnReads() throws {
+        let key = PersistentKey("com.example.key.\(#function)", defaultValue: Data())
+        let storage = try XCTUnwrap(StubbedUserDefaults(suiteName: suiteName))
+        let original = EqualityCallbackData([1])
+        let replacement = EqualityCallbackData([1])
+        let first = RecordingKeyObserver()
+        let second = RecordingKeyObserver()
+        let center = NotificationCenter.default
+
+        storage.stubbedObject = original
+        storage.register(observer: first, for: key, with: nil, and: #selector(RecordingKeyObserver.didReceive(_:)))
+        center.post(name: UserDefaults.didChangeNotification, object: storage)
+        center.post(name: UserDefaults.didChangeNotification, object: storage)
+
+        // Only the new observer sees this value before the key returns to the first observer's comparison value.
+        storage.stubbedObject = EqualityCallbackData([2])
+        storage.register(observer: second, for: key, with: nil, and: #selector(RecordingKeyObserver.didReceive(_:)))
+        storage.stubbedObject = original
+        center.post(name: UserDefaults.didChangeNotification, object: storage)
+        XCTAssertTrue(first.observations.isEmpty)
+        XCTAssertEqual(second.observations.count, 1)
+
+        // An equal but distinct read becomes the next comparison value for both observers.
+        storage.stubbedObject = replacement
+        center.post(name: UserDefaults.didChangeNotification, object: storage)
+        storage.stubbedObject = EqualityCallbackData([3])
+        center.post(name: UserDefaults.didChangeNotification, object: storage)
+        XCTAssertEqual(original.equalityCheckCount, 1)
+        XCTAssertEqual(replacement.equalityCheckCount, 1)
+        XCTAssertEqual(first.observations.count, 1)
+        XCTAssertEqual(second.observations.count, 2)
+
+        storage.deregister(first, for: key, context: nil)
+        storage.deregister(second, for: key, context: nil)
+    }
+
     func test_register_registrationsWithSameNumberShareOneComparison() throws {
         let key = PersistentKey("com.example.key.\(#function)", defaultValue: 0)
         let storage = try XCTUnwrap(StubbedUserDefaults(suiteName: suiteName))

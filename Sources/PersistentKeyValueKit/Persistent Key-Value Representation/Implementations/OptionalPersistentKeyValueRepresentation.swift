@@ -61,11 +61,23 @@ extension OptionalPersistentKeyValueRepresentation: PersistentKeyValueRepresenta
             return .none
         }
         
-        return originalArray
+        guard originalArray.count > 1, let scalar = Base.Value.self as? any BuiltInScalarPrimitive.Type else {
+            return originalArray
+        }
+
+        func wrap<Scalar: BuiltInScalarPrimitive>(as type: Scalar.Type) -> [Value] {
+            // Scalar is Base.Value. Passing through Any casts the array as a whole instead of casting each element.
+            let values = originalArray as Any as! [Scalar]
+
+            return Scalar.wrappingInOptionals(values) as Any as! [Value]
+        }
+
+        return wrap(as: scalar)
     }
     
+    @inlinable
     public func set(_ values: [Value], to propertyListArray: inout [Any]) {
-        base.set(Self.nonOptionalValues(of: values), to: &propertyListArray)
+        base.set(Value.nonNilElements(in: values), to: &propertyListArray)
     }
     
     // MARK: Interfacing with Property List Dictionary
@@ -140,15 +152,22 @@ extension OptionalPersistentKeyValueRepresentation: PersistentKeyValueRepresenta
 extension OptionalPersistentKeyValueRepresentation: BuiltInContainerConversion {
     // MARK: Internal Instance Interface
 
-    func builtInPropertyListArray(encoding values: [Value]) throws -> [Any] {
-        try base.checkedPropertyListArray(encoding: values.compactMap { $0 })
+    @inlinable
+    internal func builtInPropertyListArray(encoding values: [Value]) throws -> [Any] {
+        try base.checkedPropertyListArray(encoding: Value.nonNilElements(in: values))
     }
 
-    func builtInPropertyListDictionary(encoding values: [String: Value]) throws -> [String: Any] {
-        try base.checkedPropertyListDictionary(encoding: values.compactMapValues { $0 })
+    @inlinable
+    internal func builtInPropertyListDictionary(encoding values: [String: Value]) throws -> [String: Any] {
+        if Base.storesScalarDirectly {
+            return values.mapNonNilValues { $0 as Any }
+        }
+
+        return try base.checkedPropertyListDictionary(encoding: values.mapNonNilValues { $0 })
     }
 
-    func builtInValues<Element>(
+    @inlinable
+    internal func builtInValues<Element>(
         decoding propertyListArray: [Any],
         converting convert: (Value) throws -> Element
     ) throws -> [Element] {
@@ -157,8 +176,9 @@ extension OptionalPersistentKeyValueRepresentation: BuiltInContainerConversion {
         }
     }
 
-    func builtInDictionary(decoding propertyListDictionary: [String: Any]) throws -> [String: Value] {
-        try base.checkedDictionary(decoding: propertyListDictionary).mapValues(Optional.some)
+    @inlinable
+    internal func builtInDictionary(decoding propertyListDictionary: [String: Any]) throws -> [String: Value] {
+        try base.checkedDictionary(decoding: propertyListDictionary).mapStoredValues(Optional.some)
     }
 }
 
@@ -168,46 +188,33 @@ extension OptionalPersistentKeyValueRepresentation: BuiltInValueOmission {
     // MARK: Internal Instance Interface
 
     /// Encodes the non-`nil` values as an ordinary write of `base` does.
-    func builtInOrdinaryPropertyListArray(encoding values: [Value]) -> [Any]? {
-        base.propertyListArray(encoding: Self.nonOptionalValues(of: values))
+    @inlinable
+    internal func builtInOrdinaryPropertyListArray(encoding values: [Value]) -> [Any]? {
+        base.propertyListArray(encoding: Value.nonNilElements(in: values))
     }
 
     /// Encodes the non-`nil` values as an ordinary write of `base` does.
-    ///
-    /// A `base` that cannot omit values reports a failure by leaving an entry absent, so its entries are written
-    /// directly; an entry that a `base` defined outside this package writes, or changes while writing a later entry,
-    /// also fails unless it is a property list that a store accepts. Otherwise each value is written with
-    /// ``builtInOrdinaryDictionaryEntryWriter()``, which converts it through every layer of `base` before converting
-    /// the next value.
-    func builtInOrdinaryPropertyListDictionary(encoding values: [String: Value]) -> [String: Any]? {
-        guard !(base is any BuiltInValueOmission) else {
-            return propertyListDictionary(encoding: values, with: builtInOrdinaryDictionaryEntryWriter())
+    @inlinable
+    internal func builtInOrdinaryPropertyListDictionary(encoding values: [String: Value]) -> [String: Any]? {
+        if Base.storesScalarDirectly {
+            return values.mapNonNilValues { $0 as Any }
         }
 
-        let validating = !(base is any BuiltInPrimitiveConversion)
-        var objects: [String: Any] = Dictionary(minimumCapacity: values.count)
+        return propertyListDictionary(encoding: values, with: builtInOrdinaryDictionaryEntryWriter())
+    }
 
-        for (key, value) in values {
-            guard let value else {
-                continue
-            }
-
-            base.set(key, to: value, in: &objects)
-
-            guard isStorableEntry(at: key, in: &objects, validating: validating) else {
-                return nil
-            }
+    @inlinable
+    internal func builtInOrdinaryDictionary(decoding propertyListDictionary: [String: Any]) -> [String: Value] {
+        if Base.storesScalarDirectly {
+            return base.scalarDictionary(decoding: propertyListDictionary, converting: Optional.some)
         }
 
-        guard !validating || isStorableDictionary(&objects) else {
-            return nil
-        }
-
-        return objects
+        return base.dictionary(decoding: propertyListDictionary).mapStoredValues(Optional.some)
     }
 
     /// Omits a `nil` value, and writes any other value as an ordinary dictionary write of `base` does.
-    func builtInOrdinaryDictionaryEntryWriter() -> OrdinaryDictionaryEntryWriter<Value> {
+    @inlinable
+    internal func builtInOrdinaryDictionaryEntryWriter() -> OrdinaryDictionaryEntryWriter<Value> {
         let write = base.ordinaryDictionaryEntryWriter()
 
         return OrdinaryDictionaryEntryWriter(
@@ -219,30 +226,6 @@ extension OptionalPersistentKeyValueRepresentation: BuiltInValueOmission {
 
             return write(key, value, &objects)
         }
-    }
-}
-
-// MARK: - Value Compaction
-
-extension OptionalPersistentKeyValueRepresentation {
-    // MARK: Private Static Interface
-
-    /// Returns the non-`nil` elements of `values`, in order.
-    private static func nonOptionalValues(of values: [Value]) -> [Base.Value] {
-        // Ordinary writes are a hot path, and this loop runs several times faster than an unspecialized `compactMap`.
-        var nonOptionalValues: [Base.Value] = []
-
-        nonOptionalValues.reserveCapacity(values.count)
-
-        for value in values {
-            guard let value else {
-                continue
-            }
-
-            nonOptionalValues.append(value)
-        }
-
-        return nonOptionalValues
     }
 }
 

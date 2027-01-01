@@ -35,6 +35,7 @@ extension String: PrimitiveKeyValuePersistible {
     /// read return it. A Boolean decodes as `"1"` or `"0"`. In the ``PersistentKeyValueStorageFormat/propertyList``
     /// format, only a stored string decodes. `Optional<String>`, `String`-backed `RawRepresentable`,
     /// `LosslessStringConvertible`, and proxy keys over `String` inherit this behavior.
+    @inlinable
     public static func decode(storageObject: Any, format: PersistentKeyValueStorageFormat) throws -> String {
         if format != .propertyList, let number = storageObject as? NSNumber {
             return number.stringValue
@@ -57,7 +58,7 @@ extension String: PrimitiveKeyValuePersistible {
 
     @inlinable
     public static func set(_ values: [Self], to propertyListArray: inout [Any]) {
-        propertyListArray = values
+        propertyListArray = values.map { $0 as Any }
     }
 
     // MARK: Interfacing with Property List Dictionary

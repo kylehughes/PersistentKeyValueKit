@@ -95,7 +95,7 @@ extension PersistentKeyValuePublisher: Publisher {
         Downstream.Input == Output
     {
         let subscription = Subscription(
-            downstream: subscriber,
+            receiveValue: subscriber.receive(_:),
             key: key,
             store: store,
             emitsInitialValue: emitsInitialValue
@@ -114,15 +114,13 @@ extension PersistentKeyValuePublisher {
     /// - Important: This type is manually `Sendable` because `PersistentKeyValueStore` cannot require `Sendable`
     ///   conformance from `UserDefaults` or `NSUbiquitousKeyValueStore`. Access to mutable subscription state is
     ///   protected by `core`'s lock, and conforming stores are required to be thread-safe.
-    private final class Subscription<Downstream>:
+    private final class Subscription:
         Combine.Subscription,
         PersistentKeyValueSubscriptionHandoffObserving,
         @unchecked Sendable
-    where
-        Downstream: Subscriber,
-        Downstream.Failure == Never,
-        Downstream.Input == Key.Value
     {
+        typealias ReceiveValue = (Key.Value) -> Subscribers.Demand
+
         internal var didFinishSubscribing: (() -> Void)?
 
         private let bridge: StoreKeyObserverBridge
@@ -130,20 +128,16 @@ extension PersistentKeyValuePublisher {
 
         // MARK: Core Definition
 
-        /// Holds mutable subscription state in a reference type so Swift does not emit generic value witness tables for
-        /// the combined `(Key, Downstream)` state struct, while letting `bridge` invoke change handling without
-        /// retaining the `Subscription` wrapper.
-        private final class Core: StoreKeyObserverHandler, @unchecked Sendable {
-            private let key: Key
+        /// A bridge can outlive its subscription. Cancellation disconnects it from the store and subscriber.
+        private final class Core: @unchecked Sendable {
             private let lock = OSAllocatedUnfairLock()
-            private let store: any PersistentKeyValueStore
 
+            private var connection: Connection?
             private var demand: Subscribers.Demand = .none
-            private var downstream: Downstream?
             private var hasPendingChange = false
-            private var isCancelled = false
             private var isEmitting = false
-            private var pendingInitialValue: Key.Value?
+            private var pendingInitialValue: InitialValue?
+
             /// The thread that is delivering the subscription to the subscriber, or `nil` once delivery returns.
             ///
             /// Until then, only this thread delivers values, so another thread cannot call the subscriber while it is
@@ -153,69 +147,39 @@ extension PersistentKeyValuePublisher {
 
             // MARK: Internal Initialization
 
-            internal init(downstream: Downstream, key: Key, store: any PersistentKeyValueStore) {
-                self.downstream = downstream
-                self.key = key
-                self.store = store
+            internal init(receiveValue: @escaping ReceiveValue, key: Key, store: any PersistentKeyValueStore) {
+                connection = Connection(key: key, store: store, receiveValue: receiveValue)
+
                 // The publisher creates the subscription on the thread that delivers it to the subscriber.
                 subscribingThread = pthread_self()
-            }
-
-            // MARK: StoreKeyObserverHandler Implementation
-
-            internal func handleStoreKeyChange() {
-                let shouldEmit = lock.withLockUnchecked { () -> Bool in
-                    guard !isCancelled else {
-                        return false
-                    }
-
-                    hasPendingChange = true
-
-                    // A thread that is already emitting, or that is still subscribing, delivers the values queued here.
-                    guard canBecomeEmitter() else {
-                        return false
-                    }
-
-                    isEmitting = true
-
-                    return true
-                }
-
-                guard shouldEmit else {
-                    return
-                }
-
-                emitUntilDrained()
             }
 
             // MARK: Internal Instance Interface
 
             internal func cancel(deregistering bridge: StoreKeyObserverBridge) {
-                let released = lock.withLockUnchecked { () -> (Downstream?, Key.Value?)? in
-                    guard !isCancelled else {
+                let released = lock.withLockUnchecked { () -> (Connection, InitialValue?)? in
+                    guard let connection else {
                         return nil
                     }
 
-                    let released = (downstream, pendingInitialValue)
+                    let released = (connection, pendingInitialValue)
 
+                    self.connection = nil
                     demand = .none
-                    downstream = nil
                     hasPendingChange = false
-                    isCancelled = true
                     pendingInitialValue = nil
 
                     return released
                 }
 
-                guard let released else {
+                guard let (connection, initialValue) = released else {
                     return
                 }
 
-                // Releasing the subscriber can run a `deinit` that cancels this subscription again, so release it only
-                // after the lock is unlocked.
-                withExtendedLifetime(released) {}
+                // Releasing the subscriber or its initial value can cancel this subscription again.
+                withExtendedLifetime(initialValue) {}
 
-                store.deregister(bridge, for: key, context: nil)
+                connection.store.deregister(bridge, for: connection.key, context: nil)
             }
 
             internal func finishSubscribing(beforeDelivering: (() -> Void)?) {
@@ -242,6 +206,31 @@ extension PersistentKeyValuePublisher {
                 emitUntilDrained()
             }
 
+            internal func handleStoreKeyChange() {
+                let shouldEmit = lock.withLockUnchecked { () -> Bool in
+                    guard !isCancelled else {
+                        return false
+                    }
+
+                    hasPendingChange = true
+
+                    // Keep the change pending for a later demand request, active emission, or subscription handoff.
+                    guard demand != .none, canBecomeEmitter() else {
+                        return false
+                    }
+
+                    isEmitting = true
+
+                    return true
+                }
+
+                guard shouldEmit else {
+                    return
+                }
+
+                emitUntilDrained()
+            }
+
             internal func request(_ demand: Subscribers.Demand) {
                 guard demand > .none else {
                     return
@@ -254,7 +243,7 @@ extension PersistentKeyValuePublisher {
 
                     self.demand += demand
 
-                    guard canBecomeEmitter() else {
+                    guard canBecomeEmitter(), canEmit() else {
                         return false
                     }
 
@@ -271,12 +260,17 @@ extension PersistentKeyValuePublisher {
             }
 
             internal func setInitialValue(_ initialValue: Key.Value) {
+                let initial = InitialValue(initialValue)
                 lock.withLockUnchecked {
-                    pendingInitialValue = initialValue
+                    pendingInitialValue = initial
                 }
             }
 
             // MARK: Private Instance Interface
+
+            private var isCancelled: Bool {
+                connection == nil
+            }
 
             /// Whether the current thread can start delivering values. Must be called with the lock held.
             private func canBecomeEmitter() -> Bool {
@@ -292,106 +286,105 @@ extension PersistentKeyValuePublisher {
             }
 
             private func canEmit() -> Bool {
-                !isCancelled
-                    && downstream != nil
-                    && demand > .none
-                    && (pendingInitialValue != nil || hasPendingChange)
+                !isCancelled && demand != .none && (hasPendingChange || pendingInitialValue != nil)
             }
 
             /// Delivers values until none can be delivered, then releases emitter ownership. The caller must own it.
             private func emitUntilDrained() {
-                while let emission = nextEmission() {
-                    // The emission can hold the last reference to the subscriber after a concurrent cancellation, so
-                    // keep it alive until the lock is unlocked.
-                    withExtendedLifetime(emission) {
-                        deliver(emission)
+                var additionalDemand = Subscribers.Demand.none
+
+                while true {
+                    var initialValue: InitialValue?
+                    let recipient = lock.withLockUnchecked { () -> Connection? in
+                        // Add returned demand before reserving another value or handing off delivery.
+                        if additionalDemand != .none, !isCancelled {
+                            demand += additionalDemand
+                        }
+
+                        guard canEmit(), let connection else {
+                            // Release ownership under the same lock, so a concurrent change cannot be stranded.
+                            isEmitting = false
+
+                            return nil
+                        }
+
+                        if let pendingInitialValue {
+                            initialValue = pendingInitialValue
+                            self.pendingInitialValue = nil
+                        } else {
+                            hasPendingChange = false
+                        }
+
+                        if demand != .unlimited {
+                            demand -= .max(1)
+                        }
+
+                        return connection
                     }
+
+                    guard let recipient else {
+                        break
+                    }
+
+                    // Decoding can write the observed key or cancel this subscription. Read outside the lock.
+                    let value: Key.Value
+
+                    if let initialValue {
+                        value = initialValue.value
+                    } else {
+                        value = recipient.store.get(recipient.key)
+                    }
+
+                    if !lock.withLockUnchecked({ isCancelled }) {
+                        additionalDemand = recipient.receiveValue(value)
+                    }
+
+                    // The last reference to a subscriber that cancels in deinit must be released outside the lock.
+                    withExtendedLifetime(recipient) {}
                 }
             }
 
-            private func deliver(_ emission: Emission) {
+            // MARK: Connection Definition
+
+            /// Capture the subscriber's method once so each emission only needs to retain a connection.
+            private final class Connection {
+                let key: Key
+                let store: any PersistentKeyValueStore
+                let receiveValue: ReceiveValue
+
+                init(key: Key, store: any PersistentKeyValueStore, receiveValue: @escaping ReceiveValue) {
+                    self.key = key
+                    self.store = store
+                    self.receiveValue = receiveValue
+                }
+            }
+
+            // MARK: Initial Value Definition
+
+            /// Keep the initial value in one box so later changes need only check a reference, regardless of
+            /// the value's size. The box also distinguishes a captured optional nil from a pending change.
+            private final class InitialValue {
                 let value: Key.Value
 
-                switch emission.value {
-                case .current:
-                    // Read outside the lock: decoding can write the observed key and report a change synchronously.
-                    value = store.get(key)
-                case let .initial(initialValue):
-                    value = initialValue
-                }
-
-                // Decoding runs consumer code that can cancel this subscription.
-                guard !lock.withLockUnchecked({ isCancelled }) else {
-                    return
-                }
-
-                let additionalDemand = emission.downstream.receive(value)
-
-                lock.withLockUnchecked {
-                    if !isCancelled {
-                        demand += additionalDemand
-                    }
+                init(_ value: Key.Value) {
+                    self.value = value
                 }
             }
-
-            private func nextEmission() -> Emission? {
-                lock.withLockUnchecked { () -> Emission? in
-                    guard canEmit(), let downstream else {
-                        // Release emitter ownership while holding the state lock so a concurrent callback cannot queue
-                        // a change between the final emission check and ownership release.
-                        isEmitting = false
-
-                        return nil
-                    }
-
-                    let value: EmissionValue
-
-                    if let initialValue = pendingInitialValue {
-                        pendingInitialValue = nil
-                        value = .initial(initialValue)
-                    } else {
-                        hasPendingChange = false
-                        value = .current
-                    }
-
-                    if demand != .unlimited {
-                        demand -= .max(1)
-                    }
-
-                    return Emission(downstream: downstream, value: value)
-                }
-            }
-        }
-
-        // MARK: Emission Definition
-
-        /// A value reserved for delivery, with its demand already consumed.
-        private struct Emission {
-            let downstream: Downstream
-            let value: EmissionValue
-        }
-
-        private enum EmissionValue {
-            /// The current value, read after the reservation is made and the lock is released.
-            case current
-            /// The value read when the subscription was created.
-            case initial(Key.Value)
         }
 
         // MARK: Internal Initialization
 
         internal init(
-            downstream: Downstream,
+            receiveValue: @escaping ReceiveValue,
             key: Key,
             store: any PersistentKeyValueStore,
             emitsInitialValue: Bool
         ) {
-            let core = Core(downstream: downstream, key: key, store: store)
-            let changeHandler: any StoreKeyObserverHandler = core
+            let core = Core(receiveValue: receiveValue, key: key, store: store)
 
             self.core = core
             bridge = StoreKeyObserverBridge(keyID: key.id) {
-                changeHandler.handleStoreKeyChange()
+                core.handleStoreKeyChange()
             }
 
             store.register(

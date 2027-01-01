@@ -30,33 +30,18 @@ internal enum PropertyListStorage {
     /// such as in-memory values and in-process observation reads. Those objects keep an integer's width, which a
     /// representation can observe through `objCType`.
     static func equal(_ lhs: Any?, _ rhs: Any?, distinguishingIntegerWidths: Bool = false) -> Bool {
-        switch (lhs, rhs) {
-        case (nil, nil):
-            return true
-        case (nil, _), (_, nil):
-            return false
-        case (let lhs as NSNumber, let rhs as NSNumber):
-            return numbersEqual(lhs, rhs, distinguishingIntegerWidths: distinguishingIntegerWidths)
-        case (let lhs as NSString, let rhs as NSString):
-            return lhs.isEqual(rhs)
-        case (let lhs as NSData, let rhs as NSData):
-            return lhs.isEqual(rhs)
-        case (let lhs as Date, let rhs as Date):
-            return realsEqual(lhs.timeIntervalSinceReferenceDate, rhs.timeIntervalSinceReferenceDate)
-        case (let lhs as NSArray, let rhs as NSArray):
-            return lhs.count == rhs.count && zip(lhs, rhs).allSatisfy {
-                equal($0, $1, distinguishingIntegerWidths: distinguishingIntegerWidths)
-            }
-        case (let lhs as NSDictionary, let rhs as NSDictionary):
-            // `NSDictionary` keeps keys that Swift's `String` would merge as canonically equivalent.
-            return lhs.count == rhs.count && lhs.allSatisfy { key, value in
-                equal(value, rhs.object(forKey: key), distinguishingIntegerWidths: distinguishingIntegerWidths)
-            }
-        case (let lhs as URL, let rhs as URL):
-            return lhs == rhs
-        default:
-            return otherLeavesEqual(lhs, rhs)
+        guard let lhs else {
+            return rhs == nil
         }
+        guard let rhs else {
+            return false
+        }
+
+        return equalObjects(
+            lhs as AnyObject,
+            rhs as AnyObject,
+            distinguishingIntegerWidths: distinguishingIntegerWidths
+        )
     }
 
     /// Returns an immutable deep copy of a property-list object that keeps every value exactly.
@@ -66,6 +51,7 @@ internal enum PropertyListStorage {
     /// double-precision real. A migration snapshot is such a copy of the stored object, so a representation decodes
     /// the value that an ordinary read returns.
     static func exactCopy(_ object: Any) throws -> Any {
+        let object = object as AnyObject
         guard PropertyListSerialization.propertyList(object, isValidFor: .binary) else {
             throw PersistentKeyValueConversionError.invalidStorageValue
         }
@@ -74,6 +60,86 @@ internal enum PropertyListStorage {
     }
 
     // MARK: Private Static Interface
+
+    /// Uses each object's Core Foundation type to select its Foundation class without repeatedly bridging
+    /// whole containers. This also distinguishes a boolean from a number before comparing their values.
+    private static func equalObjects(_ lhs: AnyObject, _ rhs: AnyObject, distinguishingIntegerWidths: Bool) -> Bool {
+        let typeID = CFGetTypeID(lhs)
+        guard typeID == CFGetTypeID(rhs) else {
+            return false
+        }
+
+        switch typeID {
+        case CFNumberGetTypeID():
+            return numbersEqual(
+                lhs as! NSNumber,
+                rhs as! NSNumber,
+                distinguishingIntegerWidths: distinguishingIntegerWidths
+            )
+        case CFBooleanGetTypeID():
+            return (lhs as! NSNumber).boolValue == (rhs as! NSNumber).boolValue
+        case CFStringGetTypeID():
+            return (lhs as! NSString).isEqual(rhs)
+        case CFDataGetTypeID():
+            return (lhs as! NSData).isEqual(rhs)
+        case CFDateGetTypeID():
+            return realsEqual(
+                (lhs as! NSDate).timeIntervalSinceReferenceDate,
+                (rhs as! NSDate).timeIntervalSinceReferenceDate
+            )
+        case CFArrayGetTypeID():
+            let lhs = lhs as! NSArray
+            let rhs = rhs as! NSArray
+
+            return lhs.count == rhs.count && (0 ..< lhs.count).allSatisfy { index in
+                equalObjects(
+                    lhs.object(at: index) as AnyObject,
+                    rhs.object(at: index) as AnyObject,
+                    distinguishingIntegerWidths: distinguishingIntegerWidths
+                )
+            }
+        case CFDictionaryGetTypeID():
+            return dictionariesEqual(
+                lhs as! NSDictionary,
+                rhs as! NSDictionary,
+                distinguishingIntegerWidths: distinguishingIntegerWidths
+            )
+        case CFURLGetTypeID():
+            return (lhs as! URL) == (rhs as! URL)
+        default:
+            return otherLeavesEqual(lhs, rhs)
+        }
+    }
+
+    /// Foundation dictionaries keep keys that Swift strings would merge as canonically equivalent.
+    private static func dictionariesEqual(
+        _ lhs: NSDictionary,
+        _ rhs: NSDictionary,
+        distinguishingIntegerWidths: Bool
+    ) -> Bool {
+        guard lhs.count == rhs.count else {
+            return false
+        }
+
+        var matches = true
+
+        lhs.enumerateKeysAndObjects { key, value, stop in
+            guard
+                let other = rhs.object(forKey: key),
+                equalObjects(
+                    value as AnyObject,
+                    other as AnyObject,
+                    distinguishingIntegerWidths: distinguishingIntegerWidths
+                )
+            else {
+                matches = false
+                stop.pointee = true
+                return
+            }
+        }
+
+        return matches
+    }
 
     /// Returns an immutable deep copy of a property-list object that holds no mutable container or leaf, so no
     /// reader, including a representation's decoder, can change it.
@@ -84,27 +150,31 @@ internal enum PropertyListStorage {
     /// `object` must be a valid property list, as ``exactCopy(_:)`` checks before calling this. A
     /// property list cannot contain itself, so the recursion ends; a container that does contain itself would recurse
     /// forever.
-    private static func immutableCopy(of object: Any) -> Any {
-        switch object {
-        case let array as NSArray:
-            return NSArray(
-                array: array.map {
-                    immutableCopy(of: $0)
-                }
-            )
-        case let dictionary as NSDictionary:
-            let copy = NSMutableDictionary(capacity: dictionary.count)
-            for (key, value) in dictionary {
-                copy[key] = immutableCopy(of: value)
+    private static func immutableCopy(of object: AnyObject) -> AnyObject {
+        // Validation has established the Foundation types. Dispatch without trying to bridge each leaf to a collection.
+        switch CFGetTypeID(object) {
+        case CFArrayGetTypeID():
+            let array = object as! NSArray
+            let elements = (0 ..< array.count).map {
+                immutableCopy(of: array.object(at: $0) as AnyObject)
             }
 
-            return copy.copy()
-        case let string as NSString:
-            return string.copy()
-        case let data as NSData:
-            return data.copy()
+            return NSArray(array: elements)
+        case CFDictionaryGetTypeID():
+            let dictionary = object as! NSDictionary
+            let copy = NSMutableDictionary(capacity: dictionary.count)
+
+            dictionary.enumerateKeysAndObjects { key, value, _ in
+                copy[key] = immutableCopy(of: value as AnyObject)
+            }
+
+            return copy.copy() as AnyObject
+        case CFStringGetTypeID():
+            return (object as! NSString).copy() as AnyObject
+        case CFDataGetTypeID():
+            return (object as! NSData).copy() as AnyObject
         default:
-            return object as AnyObject
+            return object
         }
     }
 
@@ -114,11 +184,8 @@ internal enum PropertyListStorage {
     /// A UID compares by identity and has no public accessor for its value, but a binary property list stores only
     /// that value, so two objects of the same Core Foundation type are equal when they serialize to the same bytes.
     /// Objects that are not property lists are never equal.
-    private static func otherLeavesEqual(_ lhs: Any?, _ rhs: Any?) -> Bool {
+    private static func otherLeavesEqual(_ lhs: AnyObject, _ rhs: AnyObject) -> Bool {
         guard
-            let lhs,
-            let rhs,
-            CFGetTypeID(lhs as AnyObject) == CFGetTypeID(rhs as AnyObject),
             let lhsData = try? PropertyListSerialization.data(fromPropertyList: lhs, format: .binary, options: 0),
             let rhsData = try? PropertyListSerialization.data(fromPropertyList: rhs, format: .binary, options: 0)
         else {
@@ -129,12 +196,6 @@ internal enum PropertyListStorage {
     }
 
     private static func numbersEqual(_ lhs: NSNumber, _ rhs: NSNumber, distinguishingIntegerWidths: Bool) -> Bool {
-        let lhsIsBoolean = CFGetTypeID(lhs) == CFBooleanGetTypeID()
-        let rhsIsBoolean = CFGetTypeID(rhs) == CFBooleanGetTypeID()
-        guard !lhsIsBoolean, !rhsIsBoolean else {
-            return lhsIsBoolean && rhsIsBoolean && lhs.boolValue == rhs.boolValue
-        }
-
         let lhsDecimal = lhs as? NSDecimalNumber
         let rhsDecimal = rhs as? NSDecimalNumber
         guard lhsDecimal == nil, rhsDecimal == nil else {

@@ -27,6 +27,7 @@ extension Float: BuiltInScalarPrimitive {}
 extension Float: PrimitiveKeyValuePersistible {
     // MARK: Checked Conversion
 
+    @inlinable
     public static func decode(storageObject: Any, format: PersistentKeyValueStorageFormat) throws -> Float {
         try checkedStorageValue(from: storageObject)
     }
@@ -45,7 +46,7 @@ extension Float: PrimitiveKeyValuePersistible {
 
     @inlinable
     public static func set(_ values: [Self], to propertyListArray: inout [Any]) {
-        propertyListArray = values
+        propertyListArray = values.map { $0 as Any }
     }
 
     // MARK: Interfacing with Property List Dictionary

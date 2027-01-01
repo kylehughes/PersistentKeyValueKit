@@ -71,6 +71,7 @@ where
     /// error. Other value representations decode each entry with their
     /// ``PersistentKeyValueRepresentation/get(_:from:)-teh7`` exactly as it is implemented and throw
     /// ``PersistentKeyValueConversionError/invalidStorageValue`` when it returns `nil`.
+    @inlinable
     public static func decode(
         storageObject: Any,
         format: PersistentKeyValueStorageFormat
@@ -94,6 +95,7 @@ where
     /// each entry with their ``PersistentKeyValueRepresentation/set(_:to:in:)-91w4n`` exactly as it is implemented and
     /// throw ``PersistentKeyValueConversionError/encodingFailed`` when it leaves the entry absent or writes an entry
     /// that is not a property list that `UserDefaults` and `NSUbiquitousKeyValueStore` accept.
+    @inlinable
     public func encode(format: PersistentKeyValueStorageFormat) throws -> Any? {
         try Value.persistentKeyValueRepresentation.checkedPropertyListDictionary(encoding: self)
     }
@@ -235,5 +237,63 @@ where
         }
 
         ubiquitousStore.set(propertyListDictionary, forKey: ubiquitousStoreKey)
+    }
+}
+
+// MARK: - Container Conversion
+
+extension Dictionary where Key == String {
+    /// Reuses the key layout without copying a large reservation into every converted dictionary.
+    @inlinable
+    internal func mapStoredValues<Transformed>(
+        _ transform: (Value) throws -> Transformed
+    ) rethrows -> [String: Transformed] {
+        // mapValues keeps the original capacity. An array can contain many copies of one sparse dictionary.
+        if capacity / 4 <= count {
+            return try mapValues(transform)
+        }
+
+        var result = [String: Transformed](minimumCapacity: count)
+
+        for (key, value) in self {
+            result.updateValue(try transform(value), forKey: key)
+        }
+
+        return result
+    }
+}
+
+extension Dictionary where Key == String, Value: OptionalElement {
+    /// When all values are present, reuse the key layout unless the table is sparse. Only `Optional` conforms to
+    /// `OptionalElement`, so this dictionary yields a value for every key on the second pass too.
+    @inlinable
+    internal func mapNonNilValues<Transformed>(
+        _ transform: (Value.Wrapped) -> Transformed
+    ) -> [String: Transformed] {
+        var presentCount = 0
+
+        for value in values where value.optionalValue != nil {
+            presentCount += 1
+        }
+
+        guard presentCount > 0 else {
+            return [:]
+        }
+
+        if presentCount == count {
+            return mapStoredValues { transform($0.optionalValue!) }
+        }
+
+        // Leave room for insertion in dense results, but avoid retaining a large table for a few survivors.
+        let capacity = count / 4 <= presentCount ? count : presentCount
+        var result = [String: Transformed](minimumCapacity: capacity)
+
+        for (key, value) in self {
+            if let value = value.optionalValue {
+                result.updateValue(transform(value), forKey: key)
+            }
+        }
+
+        return result
     }
 }

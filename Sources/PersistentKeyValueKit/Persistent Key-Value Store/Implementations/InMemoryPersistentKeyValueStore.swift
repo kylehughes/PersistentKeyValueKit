@@ -143,9 +143,15 @@ public final class InMemoryPersistentKeyValueStore: @unchecked Sendable {
     ///
     /// - Parameter value: The value to store.
     /// - Parameter key: The identifier of the entry.
+    @inlinable
     public func set<Value>(_ value: Value, forKey key: String) {
-        let storedValue = Self.normalizedValue(value)
+        store(Self.normalizedValue(value), forKey: key)
+    }
 
+    // MARK: Internal Instance Interface
+
+    @usableFromInline
+    internal func store(_ storedValue: Any, forKey key: String) {
         let (replacedValue, observations) = Self.withStorageKey(for: key) { storageKey in
             lock.withLockUnchecked {
                 nextRevision &+= 1
@@ -163,23 +169,57 @@ public final class InMemoryPersistentKeyValueStore: @unchecked Sendable {
         withExtendedLifetime(replacedValue) {}
     }
 
-    // MARK: Private Static Interface
+    // MARK: Internal Static Interface
+
+    /// These types cannot contain top-level optional elements. A concrete caller can skip the dynamic collection
+    /// check entirely. All other types still use the same normalization and conditional casts as boxed values.
+    @inlinable
+    internal static func storesDirectly<Value>(_ type: Value.Type) -> Bool {
+        func matches<Scalar>(_ scalar: Scalar.Type) -> Bool {
+            type == scalar || type == Scalar?.self || type == [Scalar].self || type == [String: Scalar].self
+        }
+
+        return matches(Int.self) || matches(Bool.self) || matches(String.self) || matches(Double.self)
+            || matches(Float.self) || matches(Data.self) || matches(URL.self)
+    }
+
+    /// A compacted collection needs its elements wrapped again on a typed read. A collection cast can also
+    /// rehash every dictionary key. Keep the cast for other types, including boxes that Swift can unwrap.
+    @inlinable
+    @inline(__always)
+    internal static func value<Value>(from object: Any, as type: Value.Type) -> Value? {
+        if
+            Swift.type(of: object) != type,
+            !storesDirectly(type),
+            let collection = type as? any OptionalElementCollection.Type,
+            let value = collection.wrappingElements(of: object)
+        {
+            return value as? Value
+        }
+
+        return object as? Value
+    }
 
     /// Returns `value` without the `nil` elements of a Swift array or dictionary of optionals, or `value` itself when
     /// it is not such a collection or the compacted collection is not a `Value`.
-    private static func normalizedValue<Value>(_ value: Value) -> Any {
-        guard let collection = value as? any OptionalElementCollection else {
+    @inlinable
+    internal static func normalizedValue<Value>(_ value: Value) -> Any {
+        guard !storesDirectly(Value.self), let collection = value as? any OptionalElementCollection else {
             return value
         }
 
         let compactedValue = collection.compactedValue()
 
-        guard compactedValue is Value else {
+        // An array or dictionary can always wrap its elements again. A box or existential can impose additional
+        // constraints, so check the cast for those inputs.
+        guard Value.self is any OptionalElementCollection.Type || compactedValue is Value else {
             return value
         }
 
         return compactedValue
     }
+
+    // MARK: Private Static Interface
 
     /// Returns `keyID` with contiguous UTF-8 storage, copying it only when it has none. The result equals `keyID`, so
     /// it names the same entry.
@@ -675,19 +715,50 @@ private extension InMemoryPersistentKeyValueStore {
 // MARK: - Optional Element Collections
 
 /// A Swift collection whose `nil` elements the in-memory store removes, matching the property-list stores.
-private protocol OptionalElementCollection {
+@usableFromInline
+internal protocol OptionalElementCollection {
+    static func wrappingElements(of object: Any) -> Any?
     func compactedValue() -> Any
 }
 
 extension Array: OptionalElementCollection where Element: OptionalElement {
-    fileprivate func compactedValue() -> Any {
-        compactMap(\.optionalValue)
+    @inlinable
+    internal static func wrappingElements(of object: Any) -> Any? {
+        guard
+            InMemoryPersistentKeyValueStore.storesDirectly(Element.Wrapped.self),
+            type(of: object) == [Element.Wrapped].self
+        else {
+            return nil
+        }
+
+        return (object as! [Element.Wrapped]).map(Optional.some)
+    }
+
+    @inlinable
+    internal func compactedValue() -> Any {
+        let elements = Element.nonNilElements(in: self)
+
+        // A sparse input can leave a large reservation in the result for the lifetime of the store.
+        return elements.capacity / 4 <= elements.count ? elements : elements.map { $0 }
     }
 }
 
 extension Dictionary: OptionalElementCollection where Key == String, Value: OptionalElement {
-    fileprivate func compactedValue() -> Any {
-        compactMapValues(\.optionalValue)
+    @inlinable
+    internal static func wrappingElements(of object: Any) -> Any? {
+        guard
+            InMemoryPersistentKeyValueStore.storesDirectly(Value.Wrapped.self),
+            type(of: object) == [String: Value.Wrapped].self
+        else {
+            return nil
+        }
+
+        return (object as! [String: Value.Wrapped]).mapStoredValues(Optional.some)
+    }
+
+    @inlinable
+    internal func compactedValue() -> Any {
+        mapNonNilValues { $0 }
     }
 }
 

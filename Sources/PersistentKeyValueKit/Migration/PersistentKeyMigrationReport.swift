@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import os
 
 /// The result of a key migration operation, containing per-item outcomes in input order and the completion-tracking
 /// status.
@@ -25,6 +26,9 @@ public struct PersistentKeyMigrationReport: Sendable {
     /// The per-item migration outcomes in the order the items were supplied, or an empty array when the migration was
     /// skipped because its completion marker was already recorded.
     public let outcomes: [Outcome]
+
+    private let hasFailedOutcome: Bool
+    private let outcomeIndex: OSAllocatedUnfairLock<OutcomeIndex>?
 
     // MARK: Public Initialization
 
@@ -57,6 +61,8 @@ public struct PersistentKeyMigrationReport: Sendable {
         self.outcomes = outcomes
         self.completion = completion
         completionError = nil
+        self.hasFailedOutcome = hasFailedOutcome
+        outcomeIndex = Self.makeOutcomeIndex(for: outcomes)
     }
 
     /// Creates a migration report whose completion tracking failed with `completionError`.
@@ -75,13 +81,15 @@ public struct PersistentKeyMigrationReport: Sendable {
         self.outcomes = outcomes
         self.completionError = completionError
         completion = .failed
+        hasFailedOutcome = false
+        outcomeIndex = Self.makeOutcomeIndex(for: outcomes)
     }
 
     // MARK: Public Instance Interface
 
     /// Whether any outcome failed or completion tracking failed.
     public var hasFailures: Bool {
-        completion == .failed || Self.containsFailure(outcomes)
+        completion == .failed || hasFailedOutcome
     }
 
     /// Whether every item resolved without failure and any requested completion marker was recorded or already
@@ -107,12 +115,9 @@ public struct PersistentKeyMigrationReport: Sendable {
     /// - Parameter key: The source key of the item.
     /// - Returns: The matching outcome, or `nil` if the batch did not contain `key` or the migration was skipped
     ///   because its completion marker was already recorded.
+    @inlinable
     public func outcome<Key>(for key: Key) -> Outcome? where Key: PersistentKeyProtocol {
-        let id = key.id
-
-        return outcomes.first {
-            LiteralKeyID.match($0.sourceKeyID, id)
-        }
+        outcome(forSourceKeyID: key.id)
     }
 
     /// Throws ``PersistentKeyMigrationIncompleteError`` containing this report when ``isComplete`` is `false`.
@@ -127,12 +132,85 @@ public struct PersistentKeyMigrationReport: Sendable {
         }
     }
 
+    // MARK: Internal Instance Interface
+
+    @usableFromInline
+    internal func outcome(forSourceKeyID id: String) -> Outcome? {
+        let state = id.isContiguousUTF8 ? outcomeIndex?.withLock { $0 } : nil
+        if case .indexed(let indices) = state {
+            return indices[SourceKeyID(id: id)].map { outcomes[$0] }
+        }
+
+        let match = outcomes.indices.first { LiteralKeyID.match(outcomes[$0].sourceKeyID, id) }
+        if case .counting = state {
+            recordScan(of: match.map { $0 + 1 } ?? outcomes.count)
+        }
+
+        return match.map { outcomes[$0] }
+    }
+
+    // MARK: Private Instance Interface
+
+    /// Count comparisons instead of lookups so a few early matches never pay to index the rest of a large batch.
+    private func recordScan(of count: Int) {
+        outcomeIndex?.withLock { state in
+            guard case .counting(let remaining) = state else {
+                return
+            }
+
+            guard count >= remaining else {
+                state = .counting(remaining: remaining - count)
+                return
+            }
+
+            // Only inspect storage metadata here. Reading a bridged string can call back into this report.
+            guard outcomes.allSatisfy({ $0.sourceKeyID.isContiguousUTF8 }) else {
+                state = .linear
+                return
+            }
+
+            let indices = Dictionary(
+                outcomes.indices.lazy.map { (SourceKeyID(id: outcomes[$0].sourceKeyID), $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            state = .indexed(indices)
+        }
+    }
+
     // MARK: Private Static Interface
 
     private static func containsFailure(_ outcomes: [Outcome]) -> Bool {
         outcomes.contains {
             $0.error != nil
         }
+    }
+
+    /// Small batches skip the lock and index entirely.
+    private static func makeOutcomeIndex(for outcomes: [Outcome]) -> OSAllocatedUnfairLock<OutcomeIndex>? {
+        guard outcomes.count >= 32 else {
+            return nil
+        }
+
+        // Consider indexing only after searches have compared as many keys as three full scans.
+        return OSAllocatedUnfairLock(initialState: .counting(remaining: 3 * outcomes.count))
+    }
+
+    private struct SourceKeyID: Hashable, Sendable {
+        let id: String
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            LiteralKeyID.match(lhs.id, rhs.id)
+        }
+
+        func hash(into hasher: inout Hasher) {
+            LiteralKeyID.hash(id, into: &hasher)
+        }
+    }
+
+    private enum OutcomeIndex: Sendable {
+        case counting(remaining: Int)
+        case linear
+        case indexed([SourceKeyID: Int])
     }
 }
 

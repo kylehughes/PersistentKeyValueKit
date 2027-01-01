@@ -60,6 +60,14 @@ internal final class StoreKeyObservationRegistry: @unchecked Sendable {
 
     // MARK: Internal Static Interface
 
+    internal static func hasObservations(for store: NSObject) -> Bool {
+        guard let registry = association.valueIfCreated(for: store) else {
+            return false
+        }
+
+        return registry.lock.withLockUnchecked { !registry.observationsByKey.isEmpty }
+    }
+
     /// Returns the registry for the given store, creating it the first time it is requested.
     ///
     /// The registry is retained by the store, so it lives exactly as long as the store instance.

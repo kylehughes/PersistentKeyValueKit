@@ -9,10 +9,13 @@
 
 /// An `Optional`, used to constrain conformances to collections of optionals and to find a `nil` value at any level of
 /// nesting.
-protocol OptionalElement {
+@usableFromInline
+internal protocol OptionalElement {
     associatedtype Wrapped
 
     var optionalValue: Wrapped? { get }
+
+    static func nonNilElements(in values: [Self]) -> [Wrapped]
 }
 
 extension OptionalElement {
@@ -27,7 +30,22 @@ extension OptionalElement {
 // MARK: - OptionalElement Extension
 
 extension Optional: OptionalElement {
+    @inlinable
     var optionalValue: Wrapped? {
         self
+    }
+
+    /// Filter one level of optionals. Unwrap here so unspecialized callers avoid dispatching through
+    /// the protocol for every element.
+    @inlinable
+    static func nonNilElements(in values: [Self]) -> [Wrapped] {
+        var result: [Wrapped] = []
+        result.reserveCapacity(values.count)
+
+        for case let value? in values {
+            result.append(value)
+        }
+
+        return result
     }
 }

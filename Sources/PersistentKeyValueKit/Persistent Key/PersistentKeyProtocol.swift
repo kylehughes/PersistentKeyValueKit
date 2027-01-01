@@ -195,7 +195,7 @@ extension PersistentKeyProtocol {
             return defaultValue
         }
 
-        return object as? Value ?? defaultValue
+        return InMemoryPersistentKeyValueStore.value(from: object, as: Value.self) ?? defaultValue
     }
 
     /// Removes the value of the key from the given ``InMemoryPersistentKeyValueStore``.

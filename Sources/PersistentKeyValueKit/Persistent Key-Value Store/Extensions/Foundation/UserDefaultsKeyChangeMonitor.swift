@@ -18,8 +18,8 @@ import os
 ///
 /// - Important: This type is manually `Sendable` because its monitor delivers changes on the thread that reconciles
 ///   them. Its stored properties are immutable after initialization except `isInvalidated`, which is protected by the
-///   monitor's lock, and `lastObject` and `unsettledJoin`, which only the monitor accesses as they describe.
-///   `observer` is a weak reference.
+///   monitor's lock, and the comparison state, which only the monitor accesses as described below. `observer` is a
+///   weak reference.
 internal final class UserDefaultsKeyChangeObservation: NSObject, StoreKeyObservation, @unchecked Sendable {
     let context: UnsafeMutableRawPointer?
     let keyID: String
@@ -28,6 +28,9 @@ internal final class UserDefaultsKeyChangeObservation: NSObject, StoreKeyObserva
 
     /// Whether the observation has been invalidated. Protected by the monitor's lock.
     fileprivate var isInvalidated: Bool
+
+    /// Whether a reconciliation pass has compared this registration. Only the reconciling caller accesses it.
+    fileprivate var hasBeenCompared = false
 
     /// The key's property-list value when it was last read for this observation, which the next read is compared with.
     ///
@@ -112,10 +115,10 @@ internal final class UserDefaultsKeyChangeObservation: NSObject, StoreKeyObserva
 /// identifier bridged from an `NSString` is released while it is held. Key identifiers are matched by the code units
 /// each registration read when it was created, because reading an `NSString`'s code units calls its methods.
 ///
-/// - Important: This type is manually `Sendable` because notifications are delivered on the posting thread. Access to
-///   mutable state is protected by `lock`, except each registration's comparison value and unsettled join, which are
-///   set before the registration joins its key and then accessed only by the reconciling caller, and `userDefaults` is
-///   a weak reference.
+/// - Important: This type is manually `Sendable` because notifications are delivered on the posting thread. The lock
+///   protects mutable state except each registration's `lastObject`, `unsettledJoin`, and `hasBeenCompared`. Once
+///   a registration joins its observed key, only the reconciling caller accesses those properties. `userDefaults`
+///   is a weak reference.
 internal final class UserDefaultsKeyChangeMonitor: NSObject, @unchecked Sendable {
     private let lock: OSAllocatedUnfairLock<Void>
 
@@ -365,11 +368,24 @@ internal final class UserDefaultsKeyChangeMonitor: NSObject, @unchecked Sendable
         // write the store, report a change synchronously, register, or deregister.
         let object = userDefaults.object(forKey: observedKey.keyID) as AnyObject?
 
-        // Registrations usually share a comparison value, so an identical one reuses the previous result. Every
-        // defaults change runs this loop for every registration, so it compares objects without casting them.
+        // New registrations are appended. If the last registration has been compared, every registration in this
+        // pass saw the same previous read. When the identical object is still current, no comparison value needs
+        // replacing and no registration can have a pending first change.
         var previousComparison: (lastObject: AnyObject?, isChanged: Bool)?
 
+        if let last = observedKey.observations.last, last.hasBeenCompared {
+            let lastObject = last.lastObject
+            let isChanged = Self.isChanged(from: lastObject, to: object)
+
+            guard isChanged || lastObject !== object else {
+                return
+            }
+
+            previousComparison = (lastObject, isChanged)
+        }
+
         for observation in observedKey.observations {
+            observation.hasBeenCompared = true
             let lastObject = observation.lastObject
 
             // The latest read is kept even when it is equal, so the next read of an unchanged value is the same object.

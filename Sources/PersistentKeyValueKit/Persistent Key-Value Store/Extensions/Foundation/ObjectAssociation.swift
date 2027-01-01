@@ -28,16 +28,19 @@ internal final class ObjectAssociation<Value>: Sendable where Value: AnyObject {
         objc_getAssociatedObject(object, address) as? Value
     }
 
+    /// Reads a lazily created value under the lock that published it, without creating one.
+    internal func valueIfCreated(for object: AnyObject) -> Value? {
+        creationLock.withLockUnchecked { value(for: object) }
+    }
+
     /// Returns the value associated with `object`. The first request associates the value that `makeValue` creates.
     ///
     /// Creation is serialized per association, so concurrent first requests for the same object return the same value.
     /// Each association has its own lock, so creating one association's value never waits on another's.
     internal func value(for object: AnyObject, creatingWith makeValue: () -> Value) -> Value {
-        if let existingValue = value(for: object) {
-            return existingValue
-        }
-
-        return creationLock.withLockUnchecked {
+        // Pair every lazy lookup with the lock that published the fully initialized value. The Objective-C
+        // association table's own synchronization is invisible to Thread Sanitizer.
+        creationLock.withLockUnchecked {
             if let existingValue = value(for: object) {
                 return existingValue
             }

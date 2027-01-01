@@ -92,11 +92,13 @@ extension CodablePersistentKeyValueRepresentation: ProxyPersistentKeyValueRepres
 extension CodablePersistentKeyValueRepresentation: BuiltInProxyConversion {
     // MARK: Internal Instance Interface
 
-    func checkedProxy(for value: Value) throws -> Proxy {
+    @usableFromInline
+    internal func checkedProxy(for value: Value) throws -> Proxy {
         try encoder.encode(value)
     }
 
-    func checkedValue(for proxy: Proxy) throws -> Value {
+    @usableFromInline
+    internal func checkedValue(for proxy: Proxy) throws -> Value {
         try decoder.decode(Value.self, from: proxy)
     }
 }

@@ -495,6 +495,45 @@ final class MigrationNativeFidelityTests: XCTestCase {
         XCTAssertTrue(type(of: try PropertyListStorage.exactCopy(1.5)) is AnyClass)
     }
 
+    func test_immutableCopy_freezesMutableDictionaryKeyAndPreservesLiteralSiblings() throws {
+        // A CF dictionary with object callbacks retains its keys, including a mutable string.
+        var keyCallbacks = kCFTypeDictionaryKeyCallBacks
+        var valueCallbacks = kCFTypeDictionaryValueCallBacks
+        let original = try XCTUnwrap(CFDictionaryCreateMutable(nil, 2, &keyCallbacks, &valueCallbacks))
+        let mutableKey = NSMutableString(string: composed)
+        let literalKey = decomposed as NSString
+        let narrowNumber = NSNumber(value: Int32(-200_000_023))
+        let wideNumber = NSNumber(value: Int64(-200_000_023))
+
+        withExtendedLifetime((mutableKey, literalKey, narrowNumber, wideNumber)) {
+            CFDictionarySetValue(
+                original,
+                Unmanaged.passUnretained(mutableKey).toOpaque(),
+                Unmanaged.passUnretained(narrowNumber).toOpaque()
+            )
+            CFDictionarySetValue(
+                original,
+                Unmanaged.passUnretained(literalKey).toOpaque(),
+                Unmanaged.passUnretained(wideNumber).toOpaque()
+            )
+        }
+
+        let copy = try XCTUnwrap(PropertyListStorage.exactCopy(NSArray(object: original)) as? NSArray)
+        let dictionary = try XCTUnwrap(copy.firstObject as? NSDictionary)
+
+        mutableKey.setString("changed")
+
+        XCTAssertEqual(dictionary.count, 2)
+        let narrowCopy = try XCTUnwrap(dictionary.object(forKey: composed as NSString) as? NSNumber)
+        let wideCopy = try XCTUnwrap(dictionary.object(forKey: literalKey) as? NSNumber)
+
+        XCTAssertEqual(narrowCopy, narrowNumber)
+        XCTAssertEqual(wideCopy, wideNumber)
+        XCTAssertEqual(CFNumberGetByteSize(narrowCopy), 4)
+        XCTAssertEqual(CFNumberGetByteSize(wideCopy), 8)
+        XCTAssertNil(dictionary.object(forKey: "changed"))
+    }
+
     func test_memorySourceDecimalEditDuringMove_failsCleanup() throws {
         let source = InMemoryPersistentKeyValueStore()
         let destination = InMemoryPersistentKeyValueStore()
@@ -618,6 +657,24 @@ final class MigrationNativeFidelityTests: XCTestCase {
         XCTAssertFalse(PropertyListStorage.equal(NSNumber(value: 1.0), decimal))
         XCTAssertTrue(PropertyListStorage.equal(NSDecimalNumber.notANumber, NSDecimalNumber.notANumber))
         XCTAssertFalse(PropertyListStorage.equal(NSDecimalNumber.notANumber, decimal))
+    }
+
+    func test_propertyListEquality_comparesMixedFoundationAndSwiftCollections() {
+        let date = Date(timeIntervalSinceReferenceDate: 10)
+        let invalidLeaf = NSNull()
+        let foundation = NSMutableDictionary(dictionary: [
+            "values": NSArray(array: [
+                date as NSDate,
+                NSData(bytes: [2] as [UInt8], length: 1),
+                NSNumber(value: -0.0),
+            ]),
+        ])
+        let swiftValues: [Any] = [date, Data([2]), -0.0]
+
+        XCTAssertTrue(PropertyListStorage.equal(foundation, ["values": swiftValues]))
+        XCTAssertFalse(PropertyListStorage.equal(foundation, ["values": [date, Data([2]), 0.0] as [Any]]))
+        XCTAssertFalse(PropertyListStorage.equal(foundation, ["other": swiftValues]))
+        XCTAssertFalse(PropertyListStorage.equal([invalidLeaf], NSArray(object: invalidLeaf)))
     }
 
     func test_propertyListEqualityDistinguishingIntegerWidths_comparesWidthsRecursively() {

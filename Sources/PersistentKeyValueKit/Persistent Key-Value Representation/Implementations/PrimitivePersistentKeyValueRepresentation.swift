@@ -93,19 +93,22 @@ extension PrimitivePersistentKeyValueRepresentation: PersistentKeyValueRepresent
 extension PrimitivePersistentKeyValueRepresentation: BuiltInContainerConversion where Value: BuiltInContainerPrimitive {
     // MARK: Internal Instance Interface
 
-    func builtInPropertyListArray(encoding values: [Value]) throws -> [Any] {
+    @usableFromInline
+    internal func builtInPropertyListArray(encoding values: [Value]) throws -> [Any] {
         try values.compactMap {
             try $0.encode(format: .propertyList)
         }
     }
 
-    func builtInPropertyListDictionary(encoding values: [String: Value]) throws -> [String: Any] {
+    @usableFromInline
+    internal func builtInPropertyListDictionary(encoding values: [String: Value]) throws -> [String: Any] {
         try values.compactMapValues {
             try $0.encode(format: .propertyList)
         }
     }
 
-    func builtInValues<Element>(
+    @usableFromInline
+    internal func builtInValues<Element>(
         decoding propertyListArray: [Any],
         converting convert: (Value) throws -> Element
     ) throws -> [Element] {
@@ -114,8 +117,9 @@ extension PrimitivePersistentKeyValueRepresentation: BuiltInContainerConversion 
         }
     }
 
-    func builtInDictionary(decoding propertyListDictionary: [String: Any]) throws -> [String: Value] {
-        try propertyListDictionary.mapValues {
+    @usableFromInline
+    internal func builtInDictionary(decoding propertyListDictionary: [String: Any]) throws -> [String: Value] {
+        try propertyListDictionary.mapStoredValues {
             try Value.decode(storageObject: $0, format: .propertyList)
         }
     }
@@ -132,6 +136,7 @@ extension PrimitivePersistentKeyValueRepresentation: BuiltInScalarConversion whe
 // MARK: - Built-In Primitive Definition
 
 /// A primitive type defined by this package, whose container methods write only property lists that a store accepts.
+@usableFromInline
 internal protocol BuiltInPrimitive: PrimitiveKeyValuePersistible {}
 
 // MARK: - Built-In Container Primitive Definition
@@ -141,10 +146,24 @@ internal protocol BuiltInPrimitive: PrimitiveKeyValuePersistible {}
 ///
 /// Built-in scalar primitives conform to ``BuiltInScalarPrimitive`` instead: their container methods cast or convert
 /// each element exactly as their checked conversion does, so checked conversion calls those methods.
+@usableFromInline
 internal protocol BuiltInContainerPrimitive: BuiltInPrimitive {}
 
 // MARK: - Built-In Scalar Primitive Definition
 
 /// A built-in scalar primitive, such as `Int` or `URL`, whose container methods cast or convert each element exactly
 /// as its checked conversion does.
-internal protocol BuiltInScalarPrimitive: BuiltInPrimitive {}
+@usableFromInline
+internal protocol BuiltInScalarPrimitive: BuiltInPrimitive {
+    static func wrappingInOptionals(_ values: [Self]) -> [Self?]
+}
+
+extension BuiltInScalarPrimitive {
+    // MARK: Internal Static Interface
+
+    /// Wrapping through the scalar conformance lets the compiler specialize the loop for the element type.
+    @inlinable
+    internal static func wrappingInOptionals(_ values: [Self]) -> [Self?] {
+        values.map(Optional.some)
+    }
+}

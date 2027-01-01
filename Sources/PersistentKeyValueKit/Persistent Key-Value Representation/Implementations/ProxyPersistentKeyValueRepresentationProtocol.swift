@@ -87,6 +87,7 @@ extension ProxyPersistentKeyValueRepresentationProtocol {
 
     // MARK: Interfacing with Property List Array
     
+    @inlinable
     public func get(from propertyListArray: [Any]) -> [Value]? {
         guard let proxyValues = Proxy.persistentKeyValueRepresentation.get(from: propertyListArray) else {
             return nil
@@ -107,6 +108,7 @@ extension ProxyPersistentKeyValueRepresentationProtocol {
         return originalArray
     }
     
+    @inlinable
     public func set(_ values: [Value], to propertyListArray: inout [Any]) {
         var proxyValues: [Proxy] = []
         
@@ -193,6 +195,7 @@ extension ProxyPersistentKeyValueRepresentationProtocol {
 /// A proxy representation defined by this package, whose checked container conversion converts the proxies with the
 /// checked container conversion of `Proxy`, and whose ordinary container writes omit a value whose proxy `Proxy`
 /// omits.
+@usableFromInline
 internal protocol BuiltInProxyConversion:
     BuiltInContainerConversion,
     BuiltInValueOmission,
@@ -212,7 +215,8 @@ extension BuiltInProxyConversion {
 
     /// Converts `value` with ``ProxyPersistentKeyValueRepresentationProtocol/to(_:)``, throwing
     /// ``PersistentKeyValueConversionError/encodingFailed`` when it returns `nil`.
-    func checkedProxy(for value: Value) throws -> Proxy {
+    @inlinable
+    internal func checkedProxy(for value: Value) throws -> Proxy {
         guard let proxy = to(value) else {
             throw PersistentKeyValueConversionError.encodingFailed
         }
@@ -222,7 +226,8 @@ extension BuiltInProxyConversion {
 
     /// Converts `proxy` with ``ProxyPersistentKeyValueRepresentationProtocol/from(_:)``, throwing
     /// ``PersistentKeyValueConversionError/invalidValue`` when it returns `nil`.
-    func checkedValue(for proxy: Proxy) throws -> Value {
+    @inlinable
+    internal func checkedValue(for proxy: Proxy) throws -> Value {
         guard let value = from(proxy) else {
             throw PersistentKeyValueConversionError.invalidValue
         }
@@ -230,17 +235,33 @@ extension BuiltInProxyConversion {
         return value
     }
 
-    func builtInPropertyListArray(encoding values: [Value]) throws -> [Any] {
-        try Proxy.persistentKeyValueRepresentation.checkedPropertyListArray(encoding: values.map(checkedProxy(for:)))
+    @inlinable
+    internal func builtInPropertyListArray(encoding values: [Value]) throws -> [Any] {
+        let representation = Proxy.persistentKeyValueRepresentation
+        var proxies: [Proxy] = []
+
+        proxies.reserveCapacity(values.count)
+
+        for value in values {
+            proxies.append(try checkedProxy(for: value))
+        }
+
+        return try representation.checkedPropertyListArray(encoding: proxies)
     }
 
-    func builtInPropertyListDictionary(encoding values: [String: Value]) throws -> [String: Any] {
-        try Proxy.persistentKeyValueRepresentation.checkedPropertyListDictionary(
-            encoding: values.mapValues(checkedProxy(for:))
+    @inlinable
+    internal func builtInPropertyListDictionary(encoding values: [String: Value]) throws -> [String: Any] {
+        if Proxy.PersistentKeyValueRepresentation.storesScalarDirectly {
+            return try values.mapStoredValues { try checkedProxy(for: $0) as Any }
+        }
+
+        return try Proxy.persistentKeyValueRepresentation.checkedPropertyListDictionary(
+            encoding: values.mapStoredValues(checkedProxy(for:))
         )
     }
 
-    func builtInValues<Element>(
+    @inlinable
+    internal func builtInValues<Element>(
         decoding propertyListArray: [Any],
         converting convert: (Value) throws -> Element
     ) throws -> [Element] {
@@ -249,13 +270,15 @@ extension BuiltInProxyConversion {
         }
     }
 
-    func builtInDictionary(decoding propertyListDictionary: [String: Any]) throws -> [String: Value] {
+    @inlinable
+    internal func builtInDictionary(decoding propertyListDictionary: [String: Any]) throws -> [String: Value] {
         try Proxy.persistentKeyValueRepresentation.checkedDictionary(decoding: propertyListDictionary)
-            .mapValues(checkedValue(for:))
+            .mapStoredValues(checkedValue(for:))
     }
 
     /// Converts each value to its proxy once, then encodes the proxies as an ordinary write of `Proxy` does.
-    func builtInOrdinaryPropertyListArray(encoding values: [Value]) -> [Any]? {
+    @inlinable
+    internal func builtInOrdinaryPropertyListArray(encoding values: [Value]) -> [Any]? {
         var proxies: [Proxy] = []
 
         proxies.reserveCapacity(values.count)
@@ -271,44 +294,29 @@ extension BuiltInProxyConversion {
         return Proxy.persistentKeyValueRepresentation.propertyListArray(encoding: proxies)
     }
 
+    @inlinable
+    internal func builtInOrdinaryDictionary(decoding propertyListDictionary: [String: Any]) -> [String: Value] {
+        guard Proxy.PersistentKeyValueRepresentation.storesScalarDirectly else {
+            return dictionaryUsingGetter(propertyListDictionary)
+        }
+
+        // Convert each readable proxy once, even when another entry fails to decode.
+        return propertyListDictionary.mapStoredValues { ($0 as? Proxy).flatMap(from) }.mapNonNilValues { $0 }
+    }
+
     /// Converts each value to its proxy, then writes the proxy as an ordinary dictionary write of `Proxy` does.
-    ///
-    /// A `Proxy` representation that cannot omit values reports a failure by leaving an entry absent, so its entries
-    /// are written directly; an entry that a `Proxy` representation defined outside this package writes, or changes
-    /// while writing a later entry, also fails unless it is a property list that a store accepts. Otherwise each value
-    /// is written with ``builtInOrdinaryDictionaryEntryWriter()``, which converts it through every layer of `Proxy`
-    /// before converting the next value.
-    func builtInOrdinaryPropertyListDictionary(encoding values: [String: Value]) -> [String: Any]? {
-        let proxyRepresentation = Proxy.persistentKeyValueRepresentation
-
-        guard !(proxyRepresentation is any BuiltInValueOmission) else {
-            return propertyListDictionary(encoding: values, with: builtInOrdinaryDictionaryEntryWriter())
+    @inlinable
+    internal func builtInOrdinaryPropertyListDictionary(encoding values: [String: Value]) -> [String: Any]? {
+        if Proxy.PersistentKeyValueRepresentation.storesScalarDirectly {
+            return try? values.mapStoredValues { try checkedProxy(for: $0) as Any }
         }
 
-        let validating = !(proxyRepresentation is any BuiltInPrimitiveConversion)
-        var objects: [String: Any] = Dictionary(minimumCapacity: values.count)
-
-        for (key, value) in values {
-            guard let proxy = to(value) else {
-                return nil
-            }
-
-            proxyRepresentation.set(key, to: proxy, in: &objects)
-
-            guard isStorableEntry(at: key, in: &objects, validating: validating) else {
-                return nil
-            }
-        }
-
-        guard !validating || isStorableDictionary(&objects) else {
-            return nil
-        }
-
-        return objects
+        return propertyListDictionary(encoding: values, with: builtInOrdinaryDictionaryEntryWriter())
     }
 
     /// Converts the value to its proxy, then writes the proxy as an ordinary dictionary write of `Proxy` does.
-    func builtInOrdinaryDictionaryEntryWriter() -> OrdinaryDictionaryEntryWriter<Value> {
+    @inlinable
+    internal func builtInOrdinaryDictionaryEntryWriter() -> OrdinaryDictionaryEntryWriter<Value> {
         let write = Proxy.persistentKeyValueRepresentation.ordinaryDictionaryEntryWriter()
 
         return OrdinaryDictionaryEntryWriter(

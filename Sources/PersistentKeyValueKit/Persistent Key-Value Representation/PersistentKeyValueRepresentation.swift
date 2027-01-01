@@ -332,6 +332,20 @@ extension PersistentKeyValueRepresentation {
 // MARK: - Container Conversion
 
 extension PersistentKeyValueRepresentation {
+    // MARK: Internal Static Interface
+
+    // Only these representations store each element unchanged. A URL stores a string, and a custom
+    // representation can supply its own container methods even when its value is a built-in scalar.
+    @inlinable
+    internal static var storesScalarDirectly: Bool {
+        Self.self == PrimitivePersistentKeyValueRepresentation<Bool>.self
+            || Self.self == PrimitivePersistentKeyValueRepresentation<Int>.self
+            || Self.self == PrimitivePersistentKeyValueRepresentation<String>.self
+            || Self.self == PrimitivePersistentKeyValueRepresentation<Double>.self
+            || Self.self == PrimitivePersistentKeyValueRepresentation<Float>.self
+            || Self.self == PrimitivePersistentKeyValueRepresentation<Data>.self
+    }
+
     // MARK: Internal Instance Interface
 
     /// Returns the property-list array that an ordinary write stores for `values`, or `nil` if any element fails to
@@ -342,7 +356,7 @@ extension PersistentKeyValueRepresentation {
     /// which reports a failure by leaving the array empty, so an empty result for nonempty `values` is a failure. A
     /// result that a representation defined outside this package writes also fails unless it is a property list that
     /// a store accepts.
-    @usableFromInline
+    @inlinable
     internal func propertyListArray(encoding values: [Value]) -> [Any]? {
         if self is any BuiltInPrimitiveConversion {
             return propertyListArray(setting: values, validating: false)
@@ -390,6 +404,7 @@ extension PersistentKeyValueRepresentation {
     /// empty array, which it may assign or append to, and reports a failure by leaving it empty, so an empty result for
     /// nonempty `values` throws ``PersistentKeyValueConversionError/encodingFailed``. So does a result that a
     /// representation defined outside this package writes, unless it is a property list that a store accepts.
+    @inlinable
     internal func checkedPropertyListArray(encoding values: [Value]) throws -> [Any] {
         if let builtIn = self as? any BuiltInContainerConversion {
             return try builtInPropertyListArray(encoding: values, with: builtIn)
@@ -407,14 +422,18 @@ extension PersistentKeyValueRepresentation {
     /// Returns the property-list dictionary that an ordinary write stores for `values`, or `nil` if any value fails
     /// to encode.
     ///
-    /// A built-in representation that can omit values, such as `nil` optionals, converts each value once and tells an
-    /// omitted value from a failed one as it converts it. Any other representation encodes each entry with
+    /// Built-in property-list scalars are stored directly. A built-in representation that can omit values, such as
+    /// `nil` optionals, distinguishes omissions from failures as it converts each value. Other representations use
     /// ``set(_:to:in:)``, which reports a failure by leaving the entry absent, so an absent entry is a failure. An
     /// entry that a representation defined outside this package writes, or changes while writing a later entry, also
     /// fails unless it is a property list that a store accepts. Either way, the write stops at the first value that
     /// fails to encode.
-    @usableFromInline
+    @inlinable
     internal func propertyListDictionary(encoding values: [String: Value]) -> [String: Any]? {
+        if Self.storesScalarDirectly {
+            return values.mapStoredValues { $0 as Any }
+        }
+
         if self is any BuiltInPrimitiveConversion {
             return propertyListDictionary(setting: values, validating: false)
         }
@@ -433,7 +452,9 @@ extension PersistentKeyValueRepresentation {
     /// representation writes them, because that decision costs as much as writing a small dictionary.
     @usableFromInline
     internal func propertyListDictionaries(encoding dictionaries: [[String: Value]]) -> [Any]? {
-        let encode: ([String: Value]) -> [String: Any]? = if self is any BuiltInPrimitiveConversion {
+        let encode: ([String: Value]) -> [String: Any]? = if Self.storesScalarDirectly {
+            { $0.mapStoredValues { $0 as Any } }
+        } else if self is any BuiltInPrimitiveConversion {
             { propertyListDictionary(setting: $0, validating: false) }
         } else if let omitting = self as? any BuiltInValueOmission {
             { builtInOrdinaryPropertyListDictionary(encoding: $0, with: omitting) }
@@ -459,6 +480,7 @@ extension PersistentKeyValueRepresentation {
     ///
     /// If `write` calls a dictionary container method defined outside this package, the completed dictionary also
     /// fails unless every entry is a property list that a store accepts, as ``isStorableDictionary(_:)`` describes.
+    @inlinable
     internal func propertyListDictionary(
         encoding values: [String: Value],
         with write: OrdinaryDictionaryEntryWriter<Value>
@@ -488,10 +510,16 @@ extension PersistentKeyValueRepresentation {
     /// Any other representation writes the entry with ``set(_:to:in:)``, which reports a failure by leaving the entry
     /// absent; an entry that a representation defined outside this package writes also fails unless it is a property
     /// list that a store accepts, and such a writer requires validation of the completed dictionary.
-    ///
-    /// Calling the function costs more than writing the entry directly, so a built-in representation writes through
-    /// it only when the representation it wraps can omit values.
+    @inlinable
     internal func ordinaryDictionaryEntryWriter() -> OrdinaryDictionaryEntryWriter<Value> {
+        // These setters always write a valid entry, including a URL's string representation.
+        if Self.storesScalarDirectly || Self.self == PrimitivePersistentKeyValueRepresentation<URL>.self {
+            return OrdinaryDictionaryEntryWriter(requiresCompletedDictionaryValidation: false) { key, value, objects in
+                set(key, to: value, in: &objects)
+                return true
+            }
+        }
+
         if let omitting = self as? any BuiltInValueOmission {
             return builtInOrdinaryDictionaryEntryWriter(with: omitting)
         }
@@ -513,7 +541,12 @@ extension PersistentKeyValueRepresentation {
     /// failure by leaving it absent, so an absent entry throws ``PersistentKeyValueConversionError/encodingFailed``.
     /// So does an entry that a representation defined outside this package writes, or changes while writing a later
     /// entry, unless it is a property list that a store accepts.
+    @inlinable
     internal func checkedPropertyListDictionary(encoding values: [String: Value]) throws -> [String: Any] {
+        if Self.storesScalarDirectly {
+            return values.mapStoredValues { $0 as Any }
+        }
+
         if let builtIn = self as? any BuiltInContainerConversion {
             return try builtInPropertyListDictionary(encoding: values, with: builtIn)
         }
@@ -535,6 +568,7 @@ extension PersistentKeyValueRepresentation {
     /// ``PrimitivePersistentKeyValueRepresentation`` for a primitive type defined outside this package, is decoded with
     /// ``get(from:)`` exactly as it implements it, and a `nil` result throws
     /// ``PersistentKeyValueConversionError/invalidStorageValue``.
+    @inlinable
     internal func checkedValues(decoding propertyListArray: [Any]) throws -> [Value] {
         if let builtIn = self as? any BuiltInContainerConversion {
             return try builtInValues(decoding: propertyListArray, with: builtIn)
@@ -553,6 +587,7 @@ extension PersistentKeyValueRepresentation {
     /// ``PrimitivePersistentKeyValueRepresentation`` for a primitive type defined outside this package, is decoded with
     /// ``get(from:)`` exactly as it implements it, so a `nil` result throws
     /// ``PersistentKeyValueConversionError/invalidStorageValue`` before any value is converted.
+    @inlinable
     internal func checkedValues<Element>(
         decoding propertyListArray: [Any],
         converting convert: (Value) throws -> Element
@@ -577,7 +612,12 @@ extension PersistentKeyValueRepresentation {
     /// A built-in representation decodes each entry with its own checked conversion and rethrows the first error. Any
     /// other representation is decoded with ``get(_:from:)`` exactly as it implements it, and a `nil` result throws
     /// ``PersistentKeyValueConversionError/invalidStorageValue``.
+    @inlinable
     internal func checkedDictionary(decoding propertyListDictionary: [String: Any]) throws -> [String: Value] {
+        if Self.storesScalarDirectly {
+            return try propertyListDictionary.mapStoredValues { try checkedStorageValue(from: $0) }
+        }
+
         if let builtIn = self as? any BuiltInContainerConversion {
             return try builtInDictionary(decoding: propertyListDictionary, with: builtIn)
         }
@@ -601,8 +641,38 @@ extension PersistentKeyValueRepresentation {
     /// Dictionary entries are independent, so one unreadable entry (such as an enum case written by a newer app
     /// version) does not hide the others. Writing the result back keeps every readable entry and deletes the
     /// unreadable ones.
-    @usableFromInline
+    @inlinable
     internal func dictionary(decoding propertyListDictionary: [String: Any]) -> [String: Value] {
+        if Self.storesScalarDirectly {
+            return scalarDictionary(decoding: propertyListDictionary) { $0 }
+        }
+
+        // For small dictionaries read through typed keys, the getter avoids the cost of opening another
+        // representation and the intermediate collections that some wrappers allocate.
+        if propertyListDictionary.count >= 16, let builtIn = self as? any BuiltInValueOmission {
+            return builtInOrdinaryDictionary(decoding: propertyListDictionary, with: builtIn)
+        }
+
+        return dictionaryUsingGetter(propertyListDictionary)
+    }
+
+    @inlinable
+    internal func scalarDictionary<Element>(
+        decoding propertyListDictionary: [String: Any],
+        converting convert: (Value) -> Element
+    ) -> [String: Element] {
+        // Only a malformed dictionary needs to filter entries.
+        if let values = try? propertyListDictionary.mapStoredValues({
+            convert(try checkedStorageValue(from: $0))
+        }) {
+            return values
+        }
+
+        return propertyListDictionary.compactMapValues { ($0 as? Value).map(convert) }
+    }
+
+    @inlinable
+    internal func dictionaryUsingGetter(_ propertyListDictionary: [String: Any]) -> [String: Value] {
         var values: [String: Value] = Dictionary(minimumCapacity: propertyListDictionary.count)
 
         for key in propertyListDictionary.keys {
@@ -616,6 +686,7 @@ extension PersistentKeyValueRepresentation {
     ///
     /// If `validating`, a result that is not a property list that a store accepts is also a failure, and each element
     /// is replaced with its snapshot, as ``storablePropertyList(_:)`` describes.
+    @usableFromInline
     internal func propertyListArray(setting values: [Value], validating: Bool) -> [Any]? {
         var objects: [Any] = []
 
@@ -643,6 +714,7 @@ extension PersistentKeyValueRepresentation {
     /// If `validating`, an entry that is not a property list that a store accepts is also a failure, whether
     /// ``set(_:to:in:)`` wrote it for that entry's value or changed it while writing a later one, and each entry is
     /// replaced with its snapshot, as ``storablePropertyList(_:)`` describes.
+    @usableFromInline
     internal func propertyListDictionary(setting values: [String: Value], validating: Bool) -> [String: Any]? {
         var objects: [String: Any] = Dictionary(minimumCapacity: values.count)
 
@@ -661,34 +733,71 @@ extension PersistentKeyValueRepresentation {
         return objects
     }
 
-    // MARK: Private Instance Interface
+    // MARK: Built-In Conversions
 
-    // `builtIn` is `self`, so its `Value` is this representation's `Value`; the cast only restores the static type.
+    // `builtIn` is `self`, so its `Value` is this representation's `Value`. Cast through `Any` to restore
+    // the collection's static type without requesting an element-by-element conversion.
 
-    private func builtInPropertyListArray<BuiltIn: BuiltInContainerConversion>(
+    @inlinable
+    internal func builtInPropertyListArray<BuiltIn: BuiltInContainerConversion>(
         encoding values: [Value],
         with builtIn: BuiltIn
     ) throws -> [Any] {
-        try builtIn.builtInPropertyListArray(encoding: values as! [BuiltIn.Value])
+        try builtIn.builtInPropertyListArray(encoding: values as Any as! [BuiltIn.Value])
     }
 
-    private func builtInPropertyListDictionary<BuiltIn: BuiltInContainerConversion>(
+    @inlinable
+    internal func builtInPropertyListDictionary<BuiltIn: BuiltInContainerConversion>(
         encoding values: [String: Value],
         with builtIn: BuiltIn
     ) throws -> [String: Any] {
-        try builtIn.builtInPropertyListDictionary(encoding: values as! [String: BuiltIn.Value])
+        try builtIn.builtInPropertyListDictionary(encoding: values as Any as! [String: BuiltIn.Value])
     }
 
-    private func builtInValues<BuiltIn: BuiltInContainerConversion>(
+    @inlinable
+    internal func builtInOrdinaryPropertyListArray<BuiltIn: BuiltInValueOmission>(
+        encoding values: [Value],
+        with builtIn: BuiltIn
+    ) -> [Any]? {
+        builtIn.builtInOrdinaryPropertyListArray(encoding: values as Any as! [BuiltIn.Value])
+    }
+
+    @inlinable
+    internal func builtInOrdinaryPropertyListDictionary<BuiltIn: BuiltInValueOmission>(
+        encoding values: [String: Value],
+        with builtIn: BuiltIn
+    ) -> [String: Any]? {
+        builtIn.builtInOrdinaryPropertyListDictionary(encoding: values as Any as! [String: BuiltIn.Value])
+    }
+
+    @inlinable
+    internal func builtInOrdinaryDictionary<BuiltIn: BuiltInValueOmission>(
+        decoding propertyListDictionary: [String: Any],
+        with builtIn: BuiltIn
+    ) -> [String: Value] {
+        builtIn.builtInOrdinaryDictionary(decoding: propertyListDictionary) as Any as! [String: Value]
+    }
+
+    @inlinable
+    internal func builtInDictionary<BuiltIn: BuiltInContainerConversion>(
+        decoding propertyListDictionary: [String: Any],
+        with builtIn: BuiltIn
+    ) throws -> [String: Value] {
+        try builtIn.builtInDictionary(decoding: propertyListDictionary) as Any as! [String: Value]
+    }
+
+    @inlinable
+    internal func builtInValues<BuiltIn: BuiltInContainerConversion>(
         decoding propertyListArray: [Any],
         with builtIn: BuiltIn
     ) throws -> [Value] {
         try builtIn.builtInValues(decoding: propertyListArray) {
             $0
-        } as! [Value]
+        } as Any as! [Value]
     }
 
-    private func builtInValues<BuiltIn: BuiltInContainerConversion, Element>(
+    @inlinable
+    internal func builtInValues<BuiltIn: BuiltInContainerConversion, Element>(
         decoding propertyListArray: [Any],
         converting convert: (Value) throws -> Element,
         with builtIn: BuiltIn
@@ -698,58 +807,22 @@ extension PersistentKeyValueRepresentation {
         }
     }
 
-    // Ordinary writes are a hot path, and `as!` casts a collection element by element, so these reinterpret it
-    // after checking that the types are identical.
-
-    private func builtInOrdinaryPropertyListArray<BuiltIn: BuiltInValueOmission>(
-        encoding values: [Value],
-        with builtIn: BuiltIn
-    ) -> [Any]? {
-        precondition(BuiltIn.Value.self == Value.self)
-
-        return builtIn.builtInOrdinaryPropertyListArray(encoding: unsafeBitCast(values, to: [BuiltIn.Value].self))
-    }
-
-    private func builtInOrdinaryPropertyListDictionary<BuiltIn: BuiltInValueOmission>(
-        encoding values: [String: Value],
-        with builtIn: BuiltIn
-    ) -> [String: Any]? {
-        precondition(BuiltIn.Value.self == Value.self)
-
-        return builtIn.builtInOrdinaryPropertyListDictionary(
-            encoding: unsafeBitCast(values, to: [String: BuiltIn.Value].self)
-        )
-    }
-
-    private func builtInOrdinaryDictionaryEntryWriter<BuiltIn: BuiltInValueOmission>(
-        with builtIn: BuiltIn
-    ) -> OrdinaryDictionaryEntryWriter<Value> {
-        precondition(BuiltIn.Value.self == Value.self)
-
-        let write = builtIn.builtInOrdinaryDictionaryEntryWriter()
-
-        return OrdinaryDictionaryEntryWriter(
-            requiresCompletedDictionaryValidation: write.requiresCompletedDictionaryValidation
-        ) { key, value, objects in
-            write(key, unsafeBitCast(value, to: BuiltIn.Value.self), &objects)
-        }
-    }
-
-    private func builtInDictionary<BuiltIn: BuiltInContainerConversion>(
-        decoding propertyListDictionary: [String: Any],
-        with builtIn: BuiltIn
-    ) throws -> [String: Value] {
-        try builtIn.builtInDictionary(decoding: propertyListDictionary) as! [String: Value]
-    }
-
     /// Decodes `propertyListArray` with ``get(from:)``, throwing
     /// ``PersistentKeyValueConversionError/invalidStorageValue`` when it returns `nil`.
-    private func values(readingArray propertyListArray: [Any]) throws -> [Value] {
+    @inlinable
+    internal func values(readingArray propertyListArray: [Any]) throws -> [Value] {
         guard let values = get(from: propertyListArray) else {
             throw PersistentKeyValueConversionError.invalidStorageValue
         }
 
         return values
+    }
+
+    @inlinable
+    internal func builtInOrdinaryDictionaryEntryWriter<BuiltIn: BuiltInValueOmission>(
+        with builtIn: BuiltIn
+    ) -> OrdinaryDictionaryEntryWriter<Value> {
+        builtIn.builtInOrdinaryDictionaryEntryWriter() as Any as! OrdinaryDictionaryEntryWriter<Value>
     }
 }
 
@@ -770,6 +843,7 @@ extension PersistentKeyValueRepresentation {
 /// value's failed conversion can be reported instead of an earlier value's encoding error. A representation defined
 /// outside this package does not conform, so checked conversion calls its container methods exactly as it implements
 /// them, including the protocol's default implementations.
+@usableFromInline
 internal protocol BuiltInContainerConversion: PersistentKeyValueRepresentation {
     /// Returns the property-list array that stores `values`, throwing the first error.
     func builtInPropertyListArray(encoding values: [Value]) throws -> [Any]
@@ -798,6 +872,7 @@ internal protocol BuiltInContainerConversion: PersistentKeyValueRepresentation {
 ///
 /// Checked conversion uses these container methods, except when a built-in proxy or optional representation also
 /// converts each element: it then decodes one element at a time so that it reports the first error in input order.
+@usableFromInline
 internal protocol BuiltInScalarConversion: PersistentKeyValueRepresentation {}
 
 // MARK: - Built-In Primitive Conversion Definition
@@ -812,6 +887,7 @@ internal protocol BuiltInScalarConversion: PersistentKeyValueRepresentation {}
 /// write only such property lists, or encode the elements of a container through the ordinary writes of their own
 /// representation, which validate and copy what they write, so ordinary writes skip that validation. A built-in proxy
 /// or optional representation does not conform; it writes through ``BuiltInValueOmission`` instead.
+@usableFromInline
 internal protocol BuiltInPrimitiveConversion: PersistentKeyValueRepresentation {}
 
 // MARK: - Built-In Value Omission Definition
@@ -825,7 +901,11 @@ internal protocol BuiltInPrimitiveConversion: PersistentKeyValueRepresentation {
 /// conversion. Converting a value again to decide would convert a recursive value's whole subtree again at every
 /// level, which takes time exponential in its depth. A dictionary write also converts each value through every layer
 /// before converting the next, so the first value that fails to encode stops the write.
+@usableFromInline
 internal protocol BuiltInValueOmission: PersistentKeyValueRepresentation {
+    /// Returns the entries that decode through the wrapped representation, omitting unreadable entries.
+    func builtInOrdinaryDictionary(decoding propertyListDictionary: [String: Any]) -> [String: Value]
+
     /// Returns the property-list array that an ordinary write stores for `values`, or `nil` if any value fails to
     /// encode.
     func builtInOrdinaryPropertyListArray(encoding values: [Value]) -> [Any]?
@@ -842,16 +922,20 @@ internal protocol BuiltInValueOmission: PersistentKeyValueRepresentation {
 /// A callable writer of the entry that an ordinary dictionary write stores for a value.
 ///
 /// See ``PersistentKeyValueRepresentation/ordinaryDictionaryEntryWriter()``.
+@usableFromInline
 internal struct OrdinaryDictionaryEntryWriter<Value> {
     /// Whether the writer calls a dictionary container method defined outside this package, which can change an entry
     /// that an earlier call wrote, so a write must validate the completed dictionary with ``isStorableDictionary(_:)``.
-    let requiresCompletedDictionaryValidation: Bool
+    @usableFromInline
+    internal let requiresCompletedDictionaryValidation: Bool
 
-    private let write: (_ key: String, _ value: Value, _ objects: inout [String: Any]) -> Bool
+    @usableFromInline
+    internal let write: (_ key: String, _ value: Value, _ objects: inout [String: Any]) -> Bool
 
     // MARK: Initialization
 
-    init(
+    @inlinable
+    internal init(
         requiresCompletedDictionaryValidation: Bool,
         write: @escaping (_ key: String, _ value: Value, _ objects: inout [String: Any]) -> Bool
     ) {
@@ -863,7 +947,8 @@ internal struct OrdinaryDictionaryEntryWriter<Value> {
 
     /// Writes the entry for `value` at `key`, which `objects` does not yet contain, and returns whether `value`
     /// encoded.
-    func callAsFunction(_ key: String, _ value: Value, _ objects: inout [String: Any]) -> Bool {
+    @inlinable
+    internal func callAsFunction(_ key: String, _ value: Value, _ objects: inout [String: Any]) -> Bool {
         write(key, value, &objects)
     }
 }
@@ -973,6 +1058,7 @@ internal func storableCopies(of objects: [Any]) -> [(index: Int, copy: AnyObject
 /// container with its snapshot.
 ///
 /// See ``storablePropertyList(_:)``.
+@usableFromInline
 internal func isStorableEntry(at key: String, in objects: inout [String: Any], validating: Bool) -> Bool {
     guard let object = objects[key] else {
         return false
@@ -1001,6 +1087,7 @@ internal func isStorableEntry(at key: String, in objects: inout [String: Any], v
 /// adding an archive UID to it, so a write that calls one validates the completed dictionary as well as each entry.
 ///
 /// See ``storablePropertyList(_:)``.
+@usableFromInline
 internal func isStorableDictionary(_ objects: inout [String: Any]) -> Bool {
     // Reading values by index avoids retaining keys in the common case where every entry is already immutable.
     var copies: [(key: String, copy: AnyObject)] = []
@@ -1222,6 +1309,7 @@ private func storedObject(at pointer: UnsafeRawPointer?) -> AnyObject {
     Unmanaged<AnyObject>.fromOpaque(pointer!).takeUnretainedValue()
 }
 
+@inlinable
 internal func checkedStorageValue<Value>(from object: Any, as type: Value.Type = Value.self) throws -> Value {
     guard let value = object as? Value else {
         throw PersistentKeyValueConversionError.invalidStorageValue

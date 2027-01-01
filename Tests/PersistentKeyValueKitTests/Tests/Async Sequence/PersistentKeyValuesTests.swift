@@ -743,6 +743,25 @@ extension PersistentKeyValuesTests {
         XCTAssertEqual(store.deregistrationCount, 1)
     }
 
+    func test_values_retainedObserverDoesNotKeepStoreAliveAfterIteratorDeinitializes() {
+        weak var releasedStore: ObservablePersistentKeyValueStore?
+        autoreleasepool {
+            let store = ObservablePersistentKeyValueStore()
+            let key = PersistentKey("key:\(#function)", defaultValue: 0)
+            releasedStore = store
+            store.retainsObservers = true
+
+            withExtendedLifetime(key.changes(in: store).makeAsyncIterator()) {
+                XCTAssertEqual(store.registrationCount, 1)
+            }
+
+            XCTAssertEqual(store.deregistrationCount, 1)
+            store.notifyRetainedObservers(keyPath: key.id)
+        }
+
+        XCTAssertNil(releasedStore)
+    }
+
     func test_values_taskCancellationFinishesIterationAndDeregisters() async {
         let store = ObservablePersistentKeyValueStore()
         let key = PersistentKey("key:\(#function)", defaultValue: "defaultValue")
