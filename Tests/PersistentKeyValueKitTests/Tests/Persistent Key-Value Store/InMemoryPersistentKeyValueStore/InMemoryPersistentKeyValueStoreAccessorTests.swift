@@ -40,6 +40,127 @@ final class InMemoryPersistentKeyValueStoreAccessorTests: XCTestCase {
 
     // MARK: Normalization Tests
 
+    func test_get_optionalCollectionsPreserveBoxedNilCastSemantics() {
+        typealias Item = (any Sendable)?
+        let store = InMemoryPersistentKeyValueStore()
+        let arrayKey = PersistentKey(
+            "array:\(#function)",
+            defaultValue: [Item](),
+            representation: ProxyPersistentKeyValueRepresentation<[Item], Int>(to: { $0.count }, from: { _ in [] })
+        )
+        let dictionaryKey = PersistentKey(
+            "dictionary:\(#function)",
+            defaultValue: [String: Item](),
+            representation: ProxyPersistentKeyValueRepresentation<[String: Item], Int>(
+                to: { $0.count },
+                from: { _ in [:] }
+            )
+        )
+        let none: any Sendable = Optional<Int>.none as any Sendable
+        store.set([none], forKey: arrayKey.id)
+        store.set(["entry": none], forKey: dictionaryKey.id)
+
+        // A cast from an existential containing a nil optional can produce nil rather than a wrapped box.
+        let array = store.get(arrayKey)
+        let dictionary = store.get(dictionaryKey)
+        XCTAssertEqual(array.count, 1)
+        XCTAssertEqual(dictionary.count, 1)
+        XCTAssertTrue(array.first.map { $0 == nil } == true)
+        XCTAssertTrue(dictionary["entry"].map { $0 == nil } == true)
+    }
+
+    func test_get_optionalCollectionsStillBridgeFoundationValuesAndRejectInvalidElements() {
+        let store = InMemoryPersistentKeyValueStore()
+        let arrayKey = PersistentKey<[Int?]>("array:\(#function)", defaultValue: [-1])
+        let dictionaryKey = PersistentKey<[String: Int?]>("dictionary:\(#function)", defaultValue: ["default": -1])
+
+        store.set(NSArray(array: [NSNumber(value: 0), NSNumber(value: 3)]), forKey: arrayKey.id)
+        store.set(NSDictionary(dictionary: ["zero": NSNumber(value: 0)]), forKey: dictionaryKey.id)
+        XCTAssertEqual(store.get(arrayKey), [0, 3])
+        XCTAssertEqual(store.get(dictionaryKey), ["zero": 0])
+
+        store.set(["invalid"], forKey: arrayKey.id)
+        store.set(["zero": "invalid"], forKey: dictionaryKey.id)
+        XCTAssertEqual(store.get(arrayKey), arrayKey.defaultValue)
+        XCTAssertEqual(store.get(dictionaryKey), dictionaryKey.defaultValue)
+    }
+
+    func test_set_boxedOptionalCollectionsPreserveTheCompactedStorageType() throws {
+        let store = InMemoryPersistentKeyValueStore()
+        let key = "key:\(#function)"
+        let array: [Int?] = [nil, 0, nil, -1]
+        let dictionary: [String: Int?] = ["zero": 0, "omitted": nil, "negative": -1]
+
+        store.set(array as Any, forKey: key)
+        let storedArray = try XCTUnwrap(store.object(forKey: key))
+        XCTAssertTrue(type(of: storedArray) == [Int].self)
+        XCTAssertEqual(storedArray as? [Int], [0, -1])
+
+        store.set(AnyHashable(dictionary), forKey: key)
+        let storedDictionary = try XCTUnwrap(store.object(forKey: key))
+        XCTAssertTrue(type(of: storedDictionary) == [String: Int].self)
+        XCTAssertEqual(storedDictionary as? [String: Int], ["zero": 0, "negative": -1])
+    }
+
+    func test_set_mostlyNilCollectionsKeepOnlyTheSurvivingStorage() throws {
+        let store = InMemoryPersistentKeyValueStore()
+        let key = "key:\(#function)"
+        let empty = Array<Int?>(repeating: nil, count: 4_096)
+        let entries = Dictionary(uniqueKeysWithValues: empty.enumerated().map { ("entry\($0.offset)", $0.element) })
+
+        for survivor: Int? in [nil, 0] {
+            var array = empty
+            var dictionary = entries
+            array[0] = survivor
+            dictionary.updateValue(survivor, forKey: "entry0")
+
+            store.set(array, forKey: key)
+            let storedArray = try XCTUnwrap(store.object(forKey: key) as? [Int])
+            XCTAssertEqual(storedArray, survivor.map { [$0] } ?? [])
+            XCTAssertLessThan(storedArray.capacity, array.count)
+
+            store.set(dictionary, forKey: key)
+            let storedDictionary = try XCTUnwrap(store.object(forKey: key) as? [String: Int])
+            XCTAssertEqual(storedDictionary, survivor.map { ["entry0": $0] } ?? [:])
+            XCTAssertLessThan(storedDictionary.capacity, dictionary.count)
+        }
+    }
+
+    func test_set_dictionaryWithAllOuterValuesPresentPreservesInnerNil() throws {
+        let store = InMemoryPersistentKeyValueStore()
+        let key = PersistentKey<[String: Int??]>("key:\(#function)", defaultValue: [:])
+        let values: [String: Int??] = ["zero": 0, "keep": .some(nil)]
+
+        store.set(key, to: values)
+
+        let stored = try XCTUnwrap(store.object(forKey: key.id))
+        XCTAssertTrue(type(of: stored) == [String: Int?].self)
+        XCTAssertEqual(stored as? [String: Int?], ["zero": 0, "keep": nil])
+        XCTAssertEqual(store.get(key), values)
+    }
+
+    func test_set_nestedOptionalsRemoveOnlyTheOuterNil() throws {
+        let store = InMemoryPersistentKeyValueStore()
+        let key = "key:\(#function)"
+        let array: [Int??] = [nil, .some(nil), .some(7)]
+        let dictionary: [String: Int??] = ["omit": nil, "keep": .some(nil), "value": .some(7)]
+
+        store.set(array, forKey: key)
+        let storedArray = try XCTUnwrap(store.object(forKey: key))
+        XCTAssertTrue(type(of: storedArray) == [Int?].self)
+        XCTAssertEqual(storedArray as? [Int?], [nil, 7])
+        XCTAssertEqual(store.get(PersistentKey<[Int??]>(key, defaultValue: [])), [.some(nil), .some(7)])
+
+        store.set(dictionary, forKey: key)
+        let storedDictionary = try XCTUnwrap(store.object(forKey: key))
+        XCTAssertTrue(type(of: storedDictionary) == [String: Int?].self)
+        XCTAssertEqual(storedDictionary as? [String: Int?], ["keep": nil, "value": 7])
+        XCTAssertEqual(
+            store.get(PersistentKey<[String: Int??]>(key, defaultValue: [:])),
+            ["keep": .some(nil), "value": .some(7)]
+        )
+    }
+
     func test_set_compactionThatChangesValueType_storesValueUnchanged() {
         let store = InMemoryPersistentKeyValueStore()
         let keyID = "key:\(#function)"

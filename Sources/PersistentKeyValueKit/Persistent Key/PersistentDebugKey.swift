@@ -315,7 +315,7 @@ extension PersistentDebugKey {
             return defaultValue
         }
 
-        return object as? Value ?? defaultValue
+        return InMemoryPersistentKeyValueStore.value(from: object, as: Value.self) ?? defaultValue
         #else
         defaultValue
         #endif

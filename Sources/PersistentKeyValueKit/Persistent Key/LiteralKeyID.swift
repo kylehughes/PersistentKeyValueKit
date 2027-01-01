@@ -15,10 +15,9 @@ import Foundation
 /// reports U+FFFD for each of them, so distinct Foundation keys would read the same code units; these functions read
 /// or compare that identifier's code units through the `NSString` instead.
 ///
-/// Reading or comparing the code units of an identifier bridged from an `NSString` calls the object's methods, which
-/// can run arbitrary code, such as a subclass's character accessor that accesses a store. Code that compares
-/// identifiers with a lock held therefore reads them first with ``codeUnits(of:)``, without the lock, and compares the
-/// results.
+/// Reading an identifier bridged from an `NSString` can call a subclass's character accessor, which can access a
+/// store. While holding a lock, compare only identifiers known to have contiguous UTF-8 storage or code units
+/// collected with ``codeUnits(of:)`` before locking.
 @usableFromInline
 internal enum LiteralKeyID {
     // MARK: Internal Static Interface
@@ -39,38 +38,63 @@ internal enum LiteralKeyID {
         return codeUnits
     }
 
-    /// Feeds the UTF-16 code units of `keyID` into `hasher`, so identifiers that ``match(_:_:)`` hash equally.
+    /// Hashes a literal identifier in one buffer, using UTF-8 for every valid Unicode spelling.
     @usableFromInline
     internal static func hash(_ keyID: String, into hasher: inout Hasher) {
-        guard keyID.isContiguousUTF8 else {
-            for codeUnit in codeUnits(of: keyID) {
-                hasher.combine(codeUnit)
-            }
-
+        if keyID.utf8.withContiguousStorageIfAvailable({ bytes in
+            hasher.combine(bytes: UnsafeRawBufferPointer(bytes))
+        }) != nil {
             return
         }
 
-        for codeUnit in keyID.utf16 {
-            hasher.combine(codeUnit)
+        // Each UTF-16 code unit needs at most three UTF-8 bytes. Convert without replacing unpaired surrogates.
+        let string = keyID as NSString
+        let length = string.length
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 3 * length) { bytes in
+            var written = 0
+            let converted = CFStringGetBytes(
+                string,
+                CFRange(location: 0, length: length),
+                CFStringBuiltInEncodings.UTF8.rawValue,
+                0,
+                false,
+                bytes.baseAddress,
+                bytes.count,
+                &written
+            )
+
+            if converted == length {
+                hasher.combine(bytes: UnsafeRawBufferPointer(start: bytes.baseAddress, count: written))
+            } else {
+                // Separate ill-formed identifiers from valid UTF-8, including a literal U+FFFD.
+                hasher.combine(UInt8.max)
+                codeUnits(of: keyID).withUnsafeBytes { hasher.combine(bytes: $0) }
+            }
         }
     }
 
     /// Returns whether two key identifiers name the same Foundation store key.
     @usableFromInline
     internal static func match(_ lhs: String, _ rhs: String) -> Bool {
-        switch (lhs.isContiguousUTF8, rhs.isContiguousUTF8) {
-        case (true, true):
-            // Contiguous UTF-8 is valid Unicode, so its bytes are equal exactly when its UTF-16 code units are.
-            return lhs.utf8.elementsEqual(rhs.utf8)
-        case (true, false):
-            return match(native: lhs, foundation: rhs)
-        case (false, true):
-            return match(native: rhs, foundation: lhs)
-        case (false, false):
-            // Without `.compareNonliteral`, Core Foundation compares UTF-16 code units, including unpaired
-            // surrogates, without copying them.
-            return CFStringCompare(lhs as CFString, rhs as CFString, []) == .compareEqualTo
+        // Contiguous UTF-8 is valid Unicode, so byte equality also gives literal UTF-16 equality.
+        if let equal = lhs.utf8.withContiguousStorageIfAvailable({ left in
+            rhs.utf8.withContiguousStorageIfAvailable { right in
+                guard left.count == right.count else {
+                    return false
+                }
+
+                return left.isEmpty || memcmp(left.baseAddress!, right.baseAddress!, left.count) == 0
+            } ?? match(native: lhs, foundation: rhs)
+        }) {
+            return equal
         }
+
+        if rhs.isContiguousUTF8 {
+            return match(native: rhs, foundation: lhs)
+        }
+
+        // Without `.compareNonliteral`, Core Foundation compares UTF-16 code units, including unpaired surrogates.
+        return CFStringCompare(lhs as CFString, rhs as CFString, []) == .compareEqualTo
     }
 
     // MARK: Private Static Interface

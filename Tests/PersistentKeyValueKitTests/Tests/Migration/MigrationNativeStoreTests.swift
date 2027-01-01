@@ -406,8 +406,6 @@ final class MigrationNativeStoreTests: XCTestCase {
                 creationCount.withLock { $0 += 1 }
                 enteredCreation.signal()
                 secondStarted.wait()
-                // Give the racing caller time to pass the lock-free fast path and wait on `creationLock`.
-                Thread.sleep(forTimeInterval: 0.02)
 
                 return Token()
             }

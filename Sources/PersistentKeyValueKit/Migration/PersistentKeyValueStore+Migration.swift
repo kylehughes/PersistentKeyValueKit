@@ -675,15 +675,20 @@ extension PersistentKeyValueMigrationBackend {
         // `hasPrefix` compares characters, so a combining mark that joins the prefix's final `_` would hide the prefix.
         // Comparing code units of the NFC form also rejects canonically equivalent spellings of the prefix, such as one
         // with KELVIN SIGN for `K`, which the in-memory store treats as a marker's key.
-        let markerPrefix = PersistentKeyMigrationTracking.completionMarkerPrefix.utf16
+        func isReserved(_ keyID: String) -> Bool {
+            // ASCII is already in NFC, so ordinary identifiers need no Foundation conversion.
+            let normalized = keyID.utf8.allSatisfy { $0 < 128 } ? keyID : keyID.precomposedStringWithCanonicalMapping
+            return normalized.utf8.starts(with: PersistentKeyMigrationTracking.completionMarkerPrefix.utf8)
+        }
+
         var sourceIDs = Set<PersistentKeyMigrationKeyIdentity>(minimumCapacity: keyEntries.count)
         var destinationIDs = Set<PersistentKeyMigrationKeyIdentity>(minimumCapacity: keyEntries.count)
         for entry in keyEntries {
-            guard !entry.sourceID.precomposedStringWithCanonicalMapping.utf16.starts(with: markerPrefix) else {
+            guard !isReserved(entry.sourceID) else {
                 throw PersistentKeyMigrationError.reservedKey(entry.sourceID)
             }
 
-            guard !entry.destinationID.precomposedStringWithCanonicalMapping.utf16.starts(with: markerPrefix) else {
+            guard !isReserved(entry.destinationID) else {
                 throw PersistentKeyMigrationError.reservedKey(entry.destinationID)
             }
 

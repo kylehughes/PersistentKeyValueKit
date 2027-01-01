@@ -217,20 +217,19 @@ extension PersistentKeyValues {
 private final class Observer<Key>: Sendable where Key: PersistentKeyProtocol {
     private let bridge: StoreKeyObserverBridge
     private let key: Key
-    private let state: OSAllocatedUnfairLock<State>
+    private let state: OSAllocatedUnfairLock<ChangeEmissionState>
     private let store: UncheckedSendableStore
 
     // MARK: Internal Initialization
 
     internal init(key: Key, store: any PersistentKeyValueStore) {
-        let state = OSAllocatedUnfairLock(initialState: State())
-        let wrappedStore = UncheckedSendableStore(store)
+        let state = OSAllocatedUnfairLock(initialState: ChangeEmissionState())
 
         self.key = key
         self.state = state
-        self.store = wrappedStore
+        self.store = UncheckedSendableStore(store)
         bridge = StoreKeyObserverBridge(keyID: key.id) {
-            Self.valueDidChange(state: state, key: key, store: wrappedStore)
+            ChangeEmissionState.valueDidChange(state: state)
         }
     }
 
@@ -253,8 +252,12 @@ private final class Observer<Key>: Sendable where Key: PersistentKeyProtocol {
         var initialValue: Key.Value?
 
         let stream = AsyncStream(bufferingPolicy: bufferingPolicy) { continuation in
+            let emit: @Sendable () -> Void = { [key, store] in
+                continuation.yield(store.store.get(key))
+            }
+
             state.withLock {
-                $0.continuation = continuation
+                $0.emit = emit
                 $0.isEmitting = emitsInitialValue
             }
 
@@ -278,7 +281,7 @@ private final class Observer<Key>: Sendable where Key: PersistentKeyProtocol {
             }
 
             initialValue = store.store.get(key)
-            Self.emitPendingChanges(state: state, key: key, store: store)
+            ChangeEmissionState.emitPendingChanges(state: state)
         }
 
         return (stream, initialValue)
@@ -286,71 +289,48 @@ private final class Observer<Key>: Sendable where Key: PersistentKeyProtocol {
 
     /// Stops observing the store. Only the first call deregisters.
     internal func deregister() {
-        let (isFirstDeregistration, continuation) = state.withLock { state -> (Bool, AsyncStream<Key.Value>.Continuation?) in
-            guard !state.isDeregistered else {
-                return (false, nil)
-            }
+        let released = state.withLock { state in
+            let emit = state.emit
+            state.emit = nil
 
-            let released = state.continuation
-
-            state.isDeregistered = true
-            state.continuation = nil
-
-            return (true, released)
+            return emit
         }
 
-        // Releasing the continuation can release the stream's storage and run its termination handler, which
-        // deregisters again, so release it only after the state lock is unlocked.
-        withExtendedLifetime(continuation) {}
-
-        guard isFirstDeregistration else {
+        guard let released else {
             return
         }
 
+        // Releasing the callback can release the stream and run its termination handler, which deregisters again.
+        withExtendedLifetime(released) {}
+
         store.store.deregister(bridge, for: key, context: nil)
     }
+}
 
-    // MARK: Private Static Interface
+// MARK: - Change Emission State Definition
+
+/// Mutable state shared with the observer bridge and protected by an unfair lock.
+private struct ChangeEmissionState: Sendable {
+    // Keep the store and key in the callback so a bridge retained after deregistration holds neither.
+    var emit: (@Sendable () -> Void)?
+    var hasPendingChange = false
+    var isEmitting = false
+
+    // MARK: Static Interface
 
     /// Reads and yields the current value until no change is pending.
     ///
     /// Only the emitting caller runs this loop. Reads happen outside the state lock, so a representation that writes
     /// the observed key while decoding queues another read instead of deadlocking or yielding out of order.
-    private static func emitPendingChanges(
-        state: OSAllocatedUnfairLock<State>,
-        key: Key,
-        store: UncheckedSendableStore
-    ) {
-        while let continuation = takePendingChange(from: state) {
-            continuation.yield(store.store.get(key))
+    static func emitPendingChanges(state: OSAllocatedUnfairLock<Self>) {
+        while let emit = takePendingChange(from: state) {
+            emit()
         }
     }
 
-    private static func takePendingChange(
-        from state: OSAllocatedUnfairLock<State>
-    ) -> AsyncStream<Key.Value>.Continuation? {
-        state.withLock { state in
-            guard state.hasPendingChange, let continuation = state.continuation else {
-                // Release emission while holding the lock so a concurrent change cannot be recorded between the
-                // final check and the release.
-                state.isEmitting = false
-
-                return nil
-            }
-
-            state.hasPendingChange = false
-
-            return continuation
-        }
-    }
-
-    private static func valueDidChange(
-        state: OSAllocatedUnfairLock<State>,
-        key: Key,
-        store: UncheckedSendableStore
-    ) {
+    static func valueDidChange(state: OSAllocatedUnfairLock<Self>) {
         let shouldEmit = state.withLock { state -> Bool in
-            guard state.continuation != nil else {
+            guard state.emit != nil else {
                 return false
             }
 
@@ -369,18 +349,24 @@ private final class Observer<Key>: Sendable where Key: PersistentKeyProtocol {
             return
         }
 
-        emitPendingChanges(state: state, key: key, store: store)
+        emitPendingChanges(state: state)
     }
-}
 
-// MARK: - State Definition
+    // MARK: Private Static Interface
 
-extension Observer {
-    /// Mutable state protected by `OSAllocatedUnfairLock`.
-    private struct State: @unchecked Sendable {
-        var continuation: AsyncStream<Key.Value>.Continuation?
-        var hasPendingChange = false
-        var isDeregistered = false
-        var isEmitting = false
+    private static func takePendingChange(from state: OSAllocatedUnfairLock<Self>) -> (@Sendable () -> Void)? {
+        state.withLock { state in
+            guard state.hasPendingChange, let emit = state.emit else {
+                // Release emission while holding the lock so a concurrent change cannot be recorded between the
+                // final check and the release.
+                state.isEmitting = false
+
+                return nil
+            }
+
+            state.hasPendingChange = false
+
+            return emit
+        }
     }
 }

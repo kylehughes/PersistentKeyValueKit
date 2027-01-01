@@ -58,6 +58,7 @@ extension Array: PrimitiveKeyValuePersistible where Element: KeyValuePersistible
     /// round-trips, and throws ``PersistentKeyValueConversionError/invalidStorageValue`` when it returns `nil`. A
     /// built-in proxy representation over it converts the decoded proxies only after that read succeeds, so the read's
     /// error is thrown even when an earlier element's proxy conversion would fail.
+    @inlinable
     public static func decode(
         storageObject: Any,
         format: PersistentKeyValueStorageFormat
@@ -77,6 +78,7 @@ extension Array: PrimitiveKeyValuePersistible where Element: KeyValuePersistible
     /// ``PersistentKeyValueRepresentation/set(_:to:)`` exactly as it is implemented and throw
     /// ``PersistentKeyValueConversionError/encodingFailed`` when it leaves the array empty for nonempty values or
     /// writes an object that is not a property list that `UserDefaults` and `NSUbiquitousKeyValueStore` accept.
+    @inlinable
     public func encode(format: PersistentKeyValueStorageFormat) throws -> Any? {
         try Element.persistentKeyValueRepresentation.checkedPropertyListArray(encoding: self)
     }

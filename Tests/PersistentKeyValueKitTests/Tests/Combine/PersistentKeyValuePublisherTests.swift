@@ -260,19 +260,24 @@ extension PersistentKeyValuePublisherTests {
     }
 
     func test_publisher_coalescesChangesUntilDemandIsRequested() {
-        let store = ObservablePersistentKeyValueStore()
+        let store = WritingOnReadPersistentKeyValueStore()
         let key = PersistentKey("key:\(#function)", defaultValue: "defaultValue")
         let subscriber = DemandControlledSubscriber<String>()
+        var readCount = 0
+        store.onRead = { readCount += 1 }
+        defer { subscriber.cancel() }
 
         key.publisher(in: store, emitsInitialValue: false).subscribe(subscriber)
 
         store.set(key, to: "firstChangedValue")
         store.set(key, to: "secondChangedValue")
 
+        XCTAssertEqual(readCount, 0)
         XCTAssertEqual(subscriber.values, [])
 
         subscriber.request(.max(1))
 
+        XCTAssertEqual(readCount, 1)
         XCTAssertEqual(subscriber.values, ["secondChangedValue"])
     }
 
@@ -445,6 +450,23 @@ extension PersistentKeyValuePublisherTests {
         XCTAssertEqual(subscriber.values, ["defaultValue", "secondChangedValue"])
     }
 
+    func test_publisher_preservesNilInitialValueWhenAChangePrecedesDemand() {
+        let store = InMemoryPersistentKeyValueStore()
+        let key = PersistentKey<Int?>("key:\(#function)", defaultValue: 7)
+        store.set(key, to: nil)
+        let subscriber = DemandControlledSubscriber<Int?>()
+        defer { subscriber.cancel() }
+
+        key.publisher(in: store).subscribe(subscriber)
+        store.set(key, to: 11)
+
+        subscriber.request(.max(1))
+        XCTAssertEqual(subscriber.values, [nil])
+
+        subscriber.request(.max(1))
+        XCTAssertEqual(subscriber.values, [nil, 11])
+    }
+
     func test_publisher_reentrantDemandAndChangeDoNotNestEmissions() {
         let store = ObservablePersistentKeyValueStore()
         let key = PersistentKey("key:\(#function)", defaultValue: "defaultValue")
@@ -469,6 +491,29 @@ extension PersistentKeyValuePublisherTests {
         XCTAssertEqual(subscriber.maximumReceiveDepth, 1)
 
         subscriber.cancel()
+    }
+
+    func test_publisher_returnedDemandDrainsChangesWrittenByTheSubscriber() {
+        let store = InMemoryPersistentKeyValueStore()
+        let key = PersistentKey("key:\(#function)", defaultValue: 0)
+        let subscriber = DemandControlledSubscriber<Int> { value in
+            guard value < 128 else {
+                return .none
+            }
+
+            store.set(key, to: value + 1)
+
+            return .max(1)
+        }
+        defer { subscriber.cancel() }
+
+        key.publisher(in: store).subscribe(subscriber)
+        subscriber.request(.max(1))
+        store.set(key, to: 129)
+        XCTAssertEqual(subscriber.values, Array(0 ... 128))
+
+        subscriber.request(.max(1))
+        XCTAssertEqual(subscriber.values, Array(0 ... 129))
     }
 
     func test_publisher_storeChangeOnSubscribingThreadDuringSubscriptionDeliversDemandRequestedOnAnotherThread() {
@@ -842,6 +887,32 @@ extension PersistentKeyValuePublisherTests {
         XCTAssertTrue(subscriptionBox.didCancelInDeinit)
     }
 
+    func test_publisher_cancellingInReceiveDiscardsReturnedDemandAndPendingChange() {
+        let store = ObservablePersistentKeyValueStore()
+        let key = PersistentKey("key:\(#function)", defaultValue: 0)
+        let box = SubscriptionBox()
+        var values: [Int] = []
+        let subscriber = AnySubscriber<Int, Never>(
+            receiveSubscription: {
+                box.subscription = $0
+                $0.request(.max(1))
+            },
+            receiveValue: { value in
+                values.append(value)
+                store.set(key, to: 1)
+                box.subscription?.cancel()
+
+                return .unlimited
+            }
+        )
+
+        key.publisher(in: store).subscribe(subscriber)
+        store.set(key, to: 2)
+
+        XCTAssertEqual(values, [0])
+        XCTAssertEqual(store.deregistrationCount, 1)
+    }
+
     func test_publisher_decoderCancellingSubscriptionPreventsDelivery() {
         let subscriber = DemandControlledSubscriber<Int>()
         // The in-memory store does not decode values, so use a store that does.
@@ -920,6 +991,26 @@ extension PersistentKeyValuePublisherTests {
         subscriber.request(.max(1))
 
         XCTAssertEqual(subscriber.values, ["changedValue"])
+    }
+
+    func test_publisher_retainedObserverDoesNotKeepStoreAliveAfterCancellation() {
+        weak var releasedStore: ObservablePersistentKeyValueStore?
+        autoreleasepool {
+            let store = ObservablePersistentKeyValueStore()
+            let key = PersistentKey("key:\(#function)", defaultValue: 0)
+            releasedStore = store
+            store.retainsObservers = true
+
+            let subscription = key.changesPublisher(in: store).sink { _ in
+                XCTFail("A cancelled subscription received a late callback.")
+            }
+            subscription.cancel()
+
+            XCTAssertEqual(store.deregistrationCount, 1)
+            store.notifyRetainedObservers(keyPath: key.id)
+        }
+
+        XCTAssertNil(releasedStore)
     }
 
     func test_publisher_releasingCancellableDeregisters() {

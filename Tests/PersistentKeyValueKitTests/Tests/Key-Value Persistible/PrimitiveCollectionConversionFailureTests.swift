@@ -70,6 +70,16 @@ final class PrimitiveCollectionConversionFailureTests: XCTestCase {
         )
     }
 
+    func test_set_arrayOfURLDictionaries_storesStrings() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com/path?a=1"))
+
+        assertWrite(
+            PersistentKey("key:\(#function)", defaultValue: [[String: URL]]()),
+            value: [["link": url], [:]],
+            readsBack: [["link": url.absoluteString], [:]]
+        )
+    }
+
     func test_set_arrayOfOptionals_elementFails_leavesStoredArray() {
         assertFailedWriteLeavesStoredValue(
             PersistentKey("key:\(#function)", defaultValue: [CodablePayload?]()),
@@ -189,6 +199,16 @@ final class PrimitiveCollectionConversionFailureTests: XCTestCase {
         )
     }
 
+    func test_set_dictionaryOfURLProxies_missingURL_leavesStoredDictionary() throws {
+        let link = Link(url: try XCTUnwrap(URL(string: "https://example.com")))
+
+        assertFailedWriteLeavesStoredValue(
+            PersistentKey("key:\(#function)", defaultValue: [String: Link]()),
+            stored: ["old": link],
+            failing: ["new": link, "missing": Link(url: nil)]
+        )
+    }
+
     func test_set_dictionaryOfProxiesToOptionals_omitsNilProxies() {
         assertWrite(
             PersistentKey("key:\(#function)", defaultValue: [String: OptionalProxyPayload]()),
@@ -254,6 +274,46 @@ final class PrimitiveCollectionConversionFailureTests: XCTestCase {
 
     // MARK: Property-List Container Tests
 
+    func test_propertyListContainers_doNotCopyLargeUnusedDictionaryCapacity() throws {
+        var values = [String: Int](minimumCapacity: 16_384)
+        values["only"] = 42
+        var objects: [Any] = []
+        [String: Int].set([values, values], to: &objects)
+
+        XCTAssertEqual(objects.count, 2)
+        for object in objects {
+            let encoded = try XCTUnwrap(object as? [String: Any])
+            XCTAssertEqual(encoded["only"] as? Int, 42)
+            XCTAssertLessThan(encoded.capacity, values.capacity)
+        }
+
+        let proxies = values.mapValues { _ in Shape.circle }
+        let encoded = try XCTUnwrap(try proxies.encode(format: .propertyList) as? [String: Any])
+        XCTAssertEqual(encoded["only"] as? String, Shape.circle.rawValue)
+        XCTAssertLessThan(encoded.capacity, values.capacity)
+
+        let stored = values.mapValues { $0 as Any }
+        let decoded = try [String: Int].decode(storageObject: stored, format: .propertyList)
+        XCTAssertEqual(decoded, values)
+        XCTAssertLessThan(decoded.capacity, values.capacity)
+    }
+
+    func test_dictionaryOfPresentOptionals_encodesUnwrappedValuesWithoutCopyingUnusedCapacity() throws {
+        var entries = [String: Int?](minimumCapacity: 16_384)
+        entries["first"] = 0
+        entries["second"] = 42
+        var container: [String: Any] = [:]
+
+        [String: Int?].set("entries", to: entries, in: &container)
+        let ordinary = try XCTUnwrap(container["entries"] as? [String: Any])
+        let checked = try XCTUnwrap(try entries.encode(format: .propertyList) as? [String: Any])
+
+        for dictionary in [ordinary, checked] {
+            XCTAssertEqual(dictionary as? [String: Int], ["first": 0, "second": 42])
+            XCTAssertLessThan(dictionary.capacity, entries.capacity)
+        }
+    }
+
     func test_propertyListDictionary_arrayElementFails_leavesDictionaryUnchanged() {
         let representation = [CodablePayload].persistentKeyValueRepresentation
         var dictionary: [String: Any] = ["key": "stale"]
@@ -298,6 +358,20 @@ final class PrimitiveCollectionConversionFailureTests: XCTestCase {
         try assertRead(key, stored: ["circle"], readsBack: [.circle])
     }
 
+    func test_get_arrayOfOptionalScalars_wrapsOnlyAfterDecodingTheWholeArray() throws {
+        let key = PersistentKey<[Int?]>("key:\(#function)", defaultValue: [-1])
+
+        try assertRead(key, stored: [Int](), readsBack: [])
+        try assertRead(key, stored: [0], readsBack: [0])
+        try assertRead(key, stored: [0, -3, 42], readsBack: [0, -3, 42])
+        try assertRead(key, stored: [0, "7", 42] as [Any], readsBack: [-1])
+
+        let base = ProxyPersistentKeyValueRepresentation<Int, String>(to: { String($0) }, from: { Int($0) })
+        let representation = base.optionalRepresentation
+        XCTAssertEqual(representation.get(from: ["0", "-3", "42"]), [0, -3, 42])
+        XCTAssertNil(representation.get(from: ["0", "unknown", "42"]))
+    }
+
     func test_get_arrayOfDictionaries_valueFailsToDecode_omitsEntry() throws {
         let key = PersistentKey("key:\(#function)", defaultValue: [["default": Shape.square]])
         let stored: [Any] = [["a": "circle"], ["b": "hexagon", "c": "square"]]
@@ -310,6 +384,76 @@ final class PrimitiveCollectionConversionFailureTests: XCTestCase {
 
         try assertRead(key, stored: ["a": "circle", "b": "hexagon"], readsBack: ["a": .circle])
         try assertRead(key, stored: ["b": "hexagon"], readsBack: [:])
+    }
+
+    func test_get_primitiveDictionary_filtersInvalidEntriesOnlyForOrdinaryReads() throws {
+        let key = PersistentKey("key:\(#function)", defaultValue: ["default": -1])
+        let valid: [String: Any] = ["zero": NSNumber(value: 0), "negative": -3]
+        let invalid = valid.merging(["string": "7", "fraction": 1.5]) { first, _ in first }
+
+        try assertRead(key, stored: valid, readsBack: ["zero": 0, "negative": -3])
+        try assertRead(key, stored: invalid, readsBack: ["zero": 0, "negative": -3])
+        try assertRead(key, stored: ["string": "7"], readsBack: [:])
+
+        for format in [PersistentKeyValueStorageFormat.propertyList, .userDefaults, .ubiquitousKeyValueStore] {
+            XCTAssertEqual(
+                try key.representation.decode(storageObject: valid, format: format),
+                ["zero": 0, "negative": -3]
+            )
+            XCTAssertThrowsError(try key.representation.decode(storageObject: invalid, format: format)) { error in
+                XCTAssertEqual(error as? PersistentKeyValueConversionError, .invalidStorageValue)
+            }
+        }
+    }
+
+    func test_get_dictionaryOfOptionalScalars_omitsInvalidEntriesOnlyForOrdinaryReads() throws {
+        let key = PersistentKey<[String: Int?]>("key:\(#function)", defaultValue: ["default": -1])
+        let valid: [String: Any] = ["zero": NSNumber(value: 0), "negative": -3]
+        let invalid = valid.merging(["string": "7", "fraction": 1.5]) { first, _ in first }
+
+        try assertRead(key, stored: valid, readsBack: ["zero": 0, "negative": -3])
+        try assertRead(key, stored: invalid, readsBack: ["zero": 0, "negative": -3])
+        XCTAssertThrowsError(try key.representation.decode(storageObject: invalid, format: .propertyList))
+    }
+
+    func test_get_dictionaryOfOptionalProxies_omitsWrongStorageTypesAndUnknownValues() throws {
+        let key = PersistentKey<[String: Shape?]>("key:\(#function)", defaultValue: ["default": .square])
+        let stored: [String: Any] = ["valid": "circle", "unknown": "hexagon", "wrong": 0]
+
+        try assertRead(key, stored: stored, readsBack: ["valid": .circle])
+        XCTAssertThrowsError(try key.representation.decode(storageObject: stored, format: .propertyList))
+    }
+
+    func test_get_smallAndLargeDictionaries_filterOptionalAndProxyEntriesConsistently() throws {
+        let numbers = PersistentKey("numbers:\(#function)", defaultValue: [String: Int?]())
+        let shapes = PersistentKey("shapes:\(#function)", defaultValue: [String: Shape?]())
+
+        for count in [15, 16, 17, 64] {
+            let valid = Dictionary(uniqueKeysWithValues: (0 ..< count - 2).map { ("item\($0)", $0) })
+            var storedNumbers = valid.mapValues { $0 as Any }
+            storedNumbers["wrong"] = "7"
+            storedNumbers["fraction"] = 1.5
+            try assertRead(numbers, stored: storedNumbers, readsBack: valid.mapValues(Optional.some))
+            XCTAssertThrowsError(try numbers.representation.decode(storageObject: storedNumbers, format: .propertyList))
+
+            let expected = valid.mapValues { $0.isMultiple(of: 2) ? Shape.circle : Shape.square }
+            var storedShapes = expected.mapValues { $0.rawValue as Any }
+            storedShapes["unknown"] = "hexagon"
+            storedShapes["wrong"] = 0
+            try assertRead(shapes, stored: storedShapes, readsBack: expected.mapValues(Optional.some))
+            XCTAssertThrowsError(try shapes.representation.decode(storageObject: storedShapes, format: .propertyList))
+        }
+    }
+
+    func test_get_largeDictionaryOfURLProxies_usesTheURLRepresentation() throws {
+        let key = PersistentKey("key:\(#function)", defaultValue: [String: Link]())
+        let url = try XCTUnwrap(URL(string: "https://example.com/path?a=1"))
+        let expected = Dictionary(uniqueKeysWithValues: (0 ..< 32).map { ("item\($0)", Link(url: url)) })
+        var stored = expected.mapValues { _ in url.absoluteString as Any }
+        stored["wrong"] = 42
+
+        try assertRead(key, stored: stored, readsBack: expected)
+        XCTAssertThrowsError(try key.representation.decode(storageObject: stored, format: .propertyList))
     }
 
     func test_get_dictionaryOfOptionals_valueFailsToDecode_omitsEntry() throws {
@@ -439,6 +583,14 @@ private struct CodablePayload: Codable, Equatable, KeyValuePersistible {
 
     static var persistentKeyValueRepresentation: CodablePersistentKeyValueRepresentation<Self, JSONEncoder, JSONDecoder> {
         CodablePersistentKeyValueRepresentation()
+    }
+}
+
+private struct Link: Equatable, KeyValuePersistible {
+    let url: URL?
+
+    static var persistentKeyValueRepresentation: ProxyPersistentKeyValueRepresentation<Self, URL> {
+        ProxyPersistentKeyValueRepresentation(to: { $0.url }, from: { Link(url: $0) })
     }
 }
 

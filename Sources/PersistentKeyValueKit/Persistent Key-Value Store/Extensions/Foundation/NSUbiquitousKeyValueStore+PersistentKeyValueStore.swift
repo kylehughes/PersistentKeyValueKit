@@ -96,11 +96,11 @@ extension NSUbiquitousKeyValueStore: PersistentKeyValueStore {
     internal static func changeNotification(_ notification: Notification, mayAffectKeyID keyID: String) -> Bool {
         let userInfo = notification.userInfo
 
-        if userInfo?[NSUbiquitousKeyValueStoreChangeReasonKey] as? Int == NSUbiquitousKeyValueStoreAccountChange {
+        if userInfo?[reasonKey] as? Int == NSUbiquitousKeyValueStoreAccountChange {
             return true
         }
 
-        guard let changedKeyIDs = userInfo?[NSUbiquitousKeyValueStoreChangedKeysKey] as? [String] else {
+        guard let changedKeyIDs = userInfo?[changedKeysKey] as? [String] else {
             return true
         }
 
@@ -122,15 +122,44 @@ extension NSUbiquitousKeyValueStore: PersistentKeyValueStore {
         for keyID: String,
         from ubiquitousKeyValueStore: NSUbiquitousKeyValueStore
     ) {
-        NotificationCenter.default.post(
-            name: didChangeInternallyNotification,
-            object: ubiquitousKeyValueStore,
-            userInfo: [
-                NSUbiquitousKeyValueStoreChangedKeysKey: [
-                    keyID,
-                ],
-            ]
-        )
+        let userInfo: [AnyHashable: Any] = [changedKeysKey: [keyID]]
+
+        // Only package registrations can use the known key. If this check misses a registration that
+        // receives the post, it filters the ordinary notification using userInfo.
+        if StoreKeyObservationRegistry.hasObservations(for: ubiquitousKeyValueStore) {
+            let notification = NSNotification(
+                name: didChangeInternallyNotification,
+                object: ubiquitousKeyValueStore,
+                userInfo: userInfo
+            )
+            InternalChange.association.setValue(InternalChange(keyID: keyID), for: notification)
+            NotificationCenter.default.post(notification as Notification)
+        } else {
+            NotificationCenter.default.post(
+                name: didChangeInternallyNotification,
+                object: ubiquitousKeyValueStore,
+                userInfo: userInfo
+            )
+        }
+    }
+
+    // MARK: Private Static Interface
+
+    private static let changedKeysKey = NSUbiquitousKeyValueStoreChangedKeysKey
+    private static let reasonKey = NSUbiquitousKeyValueStoreChangeReasonKey
+}
+
+// MARK: - Internal Change Definition
+
+/// Associates the key with the immutable notification created for a local write. NotificationCenter still
+/// selects the recipients of each post, so a subscription started during delivery waits for the next one.
+private final class InternalChange {
+    static let association = ObjectAssociation<InternalChange>()
+
+    let keyID: String
+
+    init(keyID: String) {
+        self.keyID = keyID
     }
 }
 
@@ -185,7 +214,7 @@ private final class UbiquitousKeyValueStoreKeyObservation: NSObject, StoreKeyObs
         )
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(didReceive(_:)),
+            selector: #selector(didReceiveInternalChange(_:)),
             name: NSUbiquitousKeyValueStore.didChangeInternallyNotification,
             object: store
         )
@@ -205,6 +234,26 @@ private final class UbiquitousKeyValueStoreKeyObservation: NSObject, StoreKeyObs
     }
 
     // MARK: Private Instance Interface
+
+    @objc
+    private func didReceiveInternalChange(_ notification: NSNotification) {
+        // A caller can post the public name too, and Foundation can copy a notification while bridging it.
+        // Only the original local notification can bypass the full payload check.
+        guard let change = InternalChange.association.value(for: notification) else {
+            didReceive(notification as Notification)
+            return
+        }
+
+        guard
+            !isInvalidated.withLock({ $0 }),
+            let observer,
+            LiteralKeyID.match(change.keyID, keyID)
+        else {
+            return
+        }
+
+        _ = observer.perform(selector, with: notification as Notification)
+    }
 
     @objc
     private func didReceive(_ notification: Notification) {

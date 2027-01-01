@@ -62,8 +62,3 @@ internal struct UncheckedSendableStore: @unchecked Sendable {
         self.store = store
     }
 }
-
-/// Erases non-`Sendable` generic parameters (such as Combine's `Subscriber`) at the `@Sendable` observer boundary.
-internal protocol StoreKeyObserverHandler: Sendable {
-    func handleStoreKeyChange()
-}
